@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "api": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"],
+      "env": {
+        "STARFIRE_ENABLE_NICHE_PROVIDER": "false",
+        "STARFIRE_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

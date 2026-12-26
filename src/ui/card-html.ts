@@ -1,0 +1,574 @@
+import type { BaiduTransferResult, SearchAggregationResult } from "../types.js";
+
+export const RESULTS_CARD_RESOURCE_URI = "ui://media-finder/results-card.html";
+export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+function escapeMarkdownCell(text: string): string {
+  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+}
+
+export function formatCliMarkdownResults(result: SearchAggregationResult): string {
+  const lines: string[] = [];
+  const meta = result.metadata;
+
+  if (meta) {
+    const yearStr = meta.year ? ` (${meta.year})` : "";
+    const ratingStr = meta.rating !== undefined ? ` · ★ ${meta.rating}` : "";
+    lines.push(`### 🎬 ${meta.title}${yearStr}${ratingStr}`);
+    if (meta.originalTitle && meta.originalTitle !== meta.title) {
+      lines.push(`- **原名**: ${meta.originalTitle} · **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+    } else {
+      lines.push(`- **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+    }
+    if (meta.attribution) {
+      lines.push(`- *${meta.attribution}*`);
+    }
+  } else {
+    lines.push(`### 🔎 检索结果：${result.intent.cleanedTitle}`);
+  }
+
+  if (result.metadataWarnings && result.metadataWarnings.length > 0) {
+    const flattened = result.metadataWarnings
+      .map((w) => w.replace(/\r?\n/g, " ").trim())
+      .filter(Boolean)
+      .join("；");
+    lines.push(`\n> [!WARNING]\n> 元数据接口提示：${flattened}`);
+  }
+
+  if (result.usedDemoMode) {
+    lines.push(
+      "\n> [!NOTE]\n> 当前未配置 `PANSOU_BASE_URL`，正在使用内置确定性演示源（`demo-fixture`）。配置自建 PanSou 后即可检索真实网盘与磁力资源。"
+    );
+  }
+
+  if (result.providerErrors.length > 0) {
+    lines.push(
+      `\n> [!WARNING]\n> 部分搜索源异常：${result.providerErrors.map((e) => `${e.provider}: ${e.message}`).join("；")}`
+    );
+  }
+
+  if (result.candidates.length === 0) {
+    lines.push(
+      `\n未找到符合条件的候选资源（共获取 ${result.totalRawCount} 条，过滤 ${result.filteredOutCount} 条）。建议放宽画质/年份条件或检查 PanSou 服务状态。`
+    );
+    return lines.join("\n");
+  }
+
+  lines.push(
+    `\n共聚合 **${result.totalRawCount}** 条原始结果，去重过滤后保留 **${result.candidates.length}** 条高信度候选：\n`
+  );
+  lines.push("| # | 来源 | 资源标题 | 规格 / 字幕 | 体积 | 风险 | 推荐动作 |");
+  lines.push("| :---: | :---: | :--- | :--- | :---: | :---: | :--- |");
+
+  for (const c of result.candidates) {
+    const tags = [...c.resolutionTags, ...c.subtitleTags].join(" / ") || "-";
+    const riskBadge =
+      c.riskLevel === "high" ? "🔴 高" : c.riskLevel === "medium" ? "🟡 需核对" : "🟢 低";
+    const actionLabel =
+      c.sourceType === "pan115"
+        ? `转存 115 分享${c.extractCode ? ` (码:${c.extractCode})` : ""}`
+        : c.recommendedChannel === "115"
+          ? `推送 115 离线`
+          : c.recommendedChannel === "baidu"
+            ? `转存百度${c.extractCode ? ` (码:${c.extractCode})` : ""}`
+            : "手动核对";
+    lines.push(
+      `| ${c.index} | \`${c.sourceType}\` | ${escapeMarkdownCell(c.title)} | ${escapeMarkdownCell(tags)} | ${escapeMarkdownCell(c.sizeLabel)} | ${riskBadge} | ${escapeMarkdownCell(actionLabel)} |`
+    );
+  }
+
+  lines.push("\n**候选引用索引（可直接按编号或链接转存）**：");
+  for (const c of result.candidates) {
+    const codeSuffix = c.extractCode ? ` · 码: \`${c.extractCode}\`` : "";
+    lines.push(`- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}`);
+  }
+
+  const flagged = result.candidates.filter((c) => c.riskReasons.length > 0);
+  if (flagged.length > 0) {
+    lines.push("\n**安全与边界提示**：");
+    const grouped = new Map<string, number[]>();
+    for (const c of flagged) {
+      const text = c.riskReasons.join("；");
+      const list = grouped.get(text) ?? [];
+      list.push(c.index);
+      grouped.set(text, list);
+    }
+    for (const [reasonText, indices] of grouped.entries()) {
+      const label = indices.map((i) => `#${i}`).join(", ");
+      lines.push(`- **${label}**: ${reasonText}`);
+    }
+  }
+
+  lines.push(
+    "\n**CLI 快捷操作**：直接回复例如 `转存 1 到 115`、`推送第 2 项到 115` 或 `转存第 3 项到百度网盘`（支持直接按编号引用，所有写操作均会弹出人工确认门禁）。"
+  );
+
+  return lines.join("\n");
+}
+
+export function formatBaiduFallbackMarkdown(result: BaiduTransferResult): string {
+  if (!result.fallbackCard) {
+    return result.message;
+  }
+  return [
+    `> [!WARNING]`,
+    `> ${result.message}`,
+    "",
+    "**手动转存兜底卡片（一键复制）**：",
+    "```text",
+    result.fallbackCard.copyText,
+    "```"
+  ].join("\n");
+}
+
+/**
+ * Generates a self-contained, zero-external-dependency MCP App HTML card (`io.modelcontextprotocol/ui`).
+ * - In Antigravity App: listens for `ui/notifications/tool-result` via `window.postMessage`,
+ *   sends `ui/initialize`, and triggers `tools/call` when the user clicks transfer buttons.
+ * - In standalone preview/browser test mode: supports `window.__STARFIRE_INITIAL_DATA__` injection
+ *   or renders a clean default state so desktop & mobile viewports can be visually verified with zero console errors.
+ */
+export function renderResultsCardHtml(initialPayload?: SearchAggregationResult): string {
+  const embeddedJson = initialPayload
+    ? JSON.stringify(initialPayload).replace(/</g, "\\u003c")
+    : "null";
+
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Starfire Media Finder — 资源卡片</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-alt: #162033;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-115: #2563eb;
+      --accent-baidu: #0d9488;
+      --risk-low: #10b981;
+      --risk-med: #f59e0b;
+      --risk-high: #ef4444;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      max-width: 100%;
+      overflow-x: hidden;
+    }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      width: 100%;
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .header-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      gap: 16px;
+      align-items: flex-start;
+    }
+    .poster {
+      width: 78px;
+      height: 112px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #1d4ed8, #0f766e);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    .poster img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .meta-body { flex: 1; min-width: 0; }
+    .meta-title {
+      margin: 0 0 4px 0;
+      font-size: 18px;
+      font-weight: 700;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      color: var(--accent);
+    }
+    .meta-sub {
+      margin: 0 0 8px 0;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .meta-overview {
+      margin: 0;
+      font-size: 13px;
+      color: #cbd5e1;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .banner {
+      background: #172554;
+      border: 1px solid #1d4ed8;
+      color: #bfdbfe;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .item-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+    }
+    .item-main { flex: 1; min-width: 0; }
+    .item-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .idx-badge {
+      background: #0b1220;
+      color: var(--accent);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1px 7px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .source-tag {
+      text-transform: uppercase;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: #0f172a;
+      color: #e2e8f0;
+      border: 1px solid var(--border);
+    }
+    .risk-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .risk-low { background: rgba(16,185,129,0.16); color: #6ee7b7; }
+    .risk-medium { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .risk-high { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .item-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-word;
+      margin: 0 0 6px 0;
+    }
+    .item-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .tag-chip {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1px 7px;
+      color: #cbd5e1;
+      font-size: 11px;
+    }
+    .risk-note {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #fcd34d;
+      overflow-wrap: anywhere;
+    }
+    .item-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      color: #ffffff;
+      white-space: nowrap;
+      transition: opacity 0.15s ease;
+    }
+    .btn:hover { opacity: 0.9; }
+    .btn-115 { background: var(--accent-115); }
+    .btn-baidu { background: var(--accent-baidu); }
+    .btn-copy {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .status-toast {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      color: #e2e8f0;
+      display: none;
+    }
+    .status-toast.visible { display: block; }
+    .empty {
+      background: var(--surface);
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 28px 16px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+    }
+    @media (max-width: 600px) {
+      body { padding: 10px; }
+      .header-card { flex-direction: column; align-items: flex-start; }
+      .poster { width: 64px; height: 92px; }
+      .item-card { flex-direction: column; align-items: stretch; }
+      .item-actions { flex-direction: row; flex-wrap: wrap; }
+      .btn { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: center; }
+    }
+  </style>
+</head>
+<body>
+  <main class="container" id="app" aria-live="polite"></main>
+  <script>
+    (function () {
+      const INITIAL_DATA = ${embeddedJson};
+      let rpcId = 1;
+
+      function escapeHtml(str) {
+        return String(str ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+
+      function sendMcpAppRequest(method, params) {
+        const id = rpcId++;
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
+        }
+        return id;
+      }
+
+      function showStatus(msg) {
+        const toast = document.getElementById("status-toast");
+        if (!toast) return;
+        toast.textContent = msg;
+        toast.classList.add("visible");
+      }
+
+      function render(data) {
+        const root = document.getElementById("app");
+        if (!root) return;
+
+        if (!data) {
+          root.innerHTML = '<div class="empty">正在等待 Starfire Media Finder 返回检索结果…</div>';
+          return;
+        }
+
+        const meta = data.metadata;
+        const title = meta ? meta.title : (data.intent ? data.intent.cleanedTitle : "媒体检索结果");
+        const subParts = [];
+        if (meta && meta.originalTitle && meta.originalTitle !== meta.title) subParts.push(meta.originalTitle);
+        if (meta && meta.year) subParts.push(String(meta.year));
+        if (meta && typeof meta.rating === "number") subParts.push("★ " + meta.rating);
+        if (meta && meta.provider) subParts.push("来源: " + meta.provider);
+
+        const posterHtml = meta && meta.posterUrl
+          ? '<img src="' + escapeHtml(meta.posterUrl) + '" alt="' + escapeHtml(title) + '" />'
+          : '<span>🎬</span>';
+
+        const metaWarnBanner = Array.isArray(data.metadataWarnings) && data.metadataWarnings.length
+          ? '<div class="banner" style="background:#451a03;border-color:#d97706;color:#fde68a;">⚠ 元数据提示：' + escapeHtml(data.metadataWarnings.join("；")) + '</div>'
+          : '';
+
+        const demoBanner = data.usedDemoMode
+          ? '<div class="banner">当前为本地确定性演示模式（未配置 PANSOU_BASE_URL）。点击转存按钮将通过 MCP 工具触发人工审批门禁。</div>'
+          : '';
+
+        const items = Array.isArray(data.candidates) ? data.candidates : [];
+        let listHtml = '';
+
+        if (items.length === 0) {
+          listHtml = '<div class="empty">未找到符合条件的候选资源，请尝试调整关键词或画质筛选。</div>';
+        } else {
+          listHtml = '<section class="list">' + items.map(function (c) {
+            const riskClass = c.riskLevel === "high" ? "risk-high" : (c.riskLevel === "medium" ? "risk-medium" : "risk-low");
+            const riskLabel = c.riskLevel === "high" ? "高风险" : (c.riskLevel === "medium" ? "需人工核对" : "低风险");
+            const chips = []
+              .concat(c.resolutionTags || [])
+              .concat(c.subtitleTags || [])
+              .map(function (t) { return '<span class="tag-chip">' + escapeHtml(t) + '</span>'; })
+              .join("");
+
+            const riskNote = c.riskReasons && c.riskReasons.length
+              ? '<div class="risk-note">⚠ ' + escapeHtml(c.riskReasons.join("；")) + '</div>'
+              : '';
+
+            const copyText = c.extractCode ? (c.url + " 提取码: " + c.extractCode) : c.url;
+
+            const primaryBtn = c.recommendedChannel === "baidu"
+              ? '<button class="btn btn-baidu" data-action="baidu" data-idx="' + c.index + '">转存至百度网盘</button>'
+              : (c.sourceType === "pan115"
+                ? '<button class="btn btn-115" data-action="pan115-share" data-idx="' + c.index + '">转存 115 分享</button>'
+                : (c.recommendedChannel === "115"
+                  ? '<button class="btn btn-115" data-action="pan115" data-idx="' + c.index + '">推送 115 离线下载</button>'
+                  : '<span class="tag-chip">需手动打开链接</span>'));
+
+            const secondaryCopyBtn = '<button class="btn btn-copy" data-action="copy" data-copy="' + escapeHtml(copyText) + '">复制链接</button>';
+
+            return (
+              '<article class="item-card">' +
+                '<div class="item-main">' +
+                  '<div class="item-top">' +
+                    '<span class="idx-badge">#' + escapeHtml(c.index) + '</span>' +
+                    '<span class="source-tag">' + escapeHtml(c.sourceType) + '</span>' +
+                    '<span class="risk-tag ' + riskClass + '">' + riskLabel + '</span>' +
+                    '<span class="tag-chip">' + escapeHtml(c.sizeLabel) + '</span>' +
+                  '</div>' +
+                  '<h3 class="item-title">' + escapeHtml(c.title) + '</h3>' +
+                  '<div class="item-tags">' + chips + '</div>' +
+                  riskNote +
+                '</div>' +
+                '<div class="item-actions">' +
+                  primaryBtn +
+                  secondaryCopyBtn +
+                '</div>' +
+              '</article>'
+            );
+          }).join("") + '</section>';
+        }
+
+        root.innerHTML =
+          '<section class="header-card">' +
+            '<div class="poster">' + posterHtml + '</div>' +
+            '<div class="meta-body">' +
+              '<h1 class="meta-title">' + escapeHtml(title) + ' <span class="pill">Starfire MCP App</span></h1>' +
+              '<p class="meta-sub">' + escapeHtml(subParts.join(" · ")) + '</p>' +
+              '<p class="meta-overview">' + escapeHtml((meta && meta.overview) || "自然语言搜影 · 多源去重过滤 · 一键触发审批转存") + '</p>' +
+            '</div>' +
+          '</section>' +
+          metaWarnBanner +
+          demoBanner +
+          '<div id="status-toast" class="status-toast"></div>' +
+          listHtml;
+
+        root.querySelectorAll("button[data-action]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const action = btn.getAttribute("data-action");
+            if (action === "copy") {
+              const txt = btn.getAttribute("data-copy") || "";
+              if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(txt).catch(function () {});
+              }
+              showStatus("已复制资源链接与提取码，可在网盘客户端直接粘贴。");
+              return;
+            }
+            const idx = Number(btn.getAttribute("data-idx"));
+            const target = items.find(function (x) { return x.index === idx; });
+            if (!target) return;
+
+            if (action === "pan115-share") {
+              sendMcpAppRequest("tools/call", {
+                name: "save_115_share_link",
+                arguments: {
+                  shareUrl: target.url,
+                  extractCode: target.extractCode
+                }
+              });
+              showStatus("已向 Antigravity 发起 #"+ idx +" 的 115 分享链接转存审批请求（Ask 门禁）。");
+            } else if (action === "pan115") {
+              sendMcpAppRequest("tools/call", {
+                name: "add_115_offline_task",
+                arguments: { urls: [target.url], confirmedManualReview: true }
+              });
+              showStatus("已向 Antigravity 发起 #"+ idx +" 的 115 离线下载审批请求（Ask 门禁）。");
+            } else if (action === "baidu") {
+              sendMcpAppRequest("tools/call", {
+                name: "transfer_to_baidu",
+                arguments: {
+                  shareUrl: target.url,
+                  extractCode: target.extractCode
+                }
+              });
+              showStatus("已向 Antigravity 发起 #"+ idx +" 的百度网盘转存审批请求（Ask 门禁）。");
+            }
+          });
+        });
+      }
+
+      window.addEventListener("message", function (event) {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.method === "ui/notifications/tool-result" && msg.params) {
+          const payload = msg.params.structuredContent || msg.params.data || null;
+          if (payload) render(payload);
+        }
+      });
+
+      sendMcpAppRequest("ui/initialize", {
+        protocolVersion: "2026-01-26",
+        appInfo: { name: "starfire-media-finder-ui", version: "1.0.0" },
+        appCapabilities: {}
+      });
+
+      render(window.__STARFIRE_INITIAL_DATA__ || INITIAL_DATA);
+    })();
+  </script>
+</body>
+</html>`;
+}

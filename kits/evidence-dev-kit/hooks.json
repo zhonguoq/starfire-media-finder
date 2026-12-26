@@ -1,0 +1,49 @@
+{
+  "evidence-dev-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/dev-safety-gate.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "evidence-dev-change-tracker": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/dev-change-tracker.mjs",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/dev-verify-recorder.mjs",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "evidence-dev-stop-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/dev-stop-review-gate.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

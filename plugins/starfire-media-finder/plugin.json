@@ -1,0 +1,18 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "starfire-media-finder",
+  "displayName": "Starfire Media Finder",
+  "version": "1.0.0",
+  "description": "Natural-language movie, TV, and anime discovery with TMDB/Bangumi normalization, deduplicated resource aggregation, and approval-gated 115/Baidu cloud transfer.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "帮我找一下 沙丘2 2024 4K 中英双语电影资源",
+    "搜一下新番 葬送的芙莉莲 1080p 简中全集",
+    "检查 Starfire 各网盘适配器与钥匙串凭证就绪状态"
+  ],
+  "author": {
+    "name": "Starfire"
+  },
+  "license": "MIT",
+  "keywords": ["media", "tmdb", "bangumi", "115", "baidu", "mcp-app"]
+}

@@ -1,0 +1,66 @@
+name: CI & Plugin Bundle Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Static checks, build self-contained bundle & unit/contract tests
+        run: npm run typecheck && npm run lint && npm run build && npm test
+
+      - name: Verify committed self-contained bundle is tracked and up-to-date
+        run: |
+          test -z "$(git status --porcelain -- plugins/starfire-media-finder/scripts/mcp-server.mjs plugins/starfire-media-finder/scripts/secrets-cli.mjs)"
+
+      - name: Package versioned distributable .zip artifacts
+        run: |
+          mkdir -p dist-release
+          STARFIRE_VER=$(node -p "require('./plugins/starfire-media-finder/plugin.json').version")
+          DEVKIT_VER=$(node -p "require('./kits/evidence-dev-kit/plugin.json').version")
+          (cd plugins/starfire-media-finder && zip -rq "../../dist-release/starfire-media-finder-v${STARFIRE_VER}.zip" .)
+          (cd kits/evidence-dev-kit && zip -rq "../../dist-release/evidence-dev-kit-v${DEVKIT_VER}.zip" .)
+
+      - name: Upload bundle zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-plugin-bundles
+          path: dist-release/*.zip
+
+  release:
+    needs: verify-and-pack
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download bundle zip artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: antigravity-plugin-bundles
+          path: dist-release
+
+      - name: Publish GitHub Release on tag
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*.zip
