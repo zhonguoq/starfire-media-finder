@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "starfire-media-finder",
   "displayName": "Starfire Media Finder",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Natural-language movie, TV, and anime discovery with TMDB/Bangumi normalization, deduplicated resource aggregation, and approval-gated 115/Baidu cloud transfer.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

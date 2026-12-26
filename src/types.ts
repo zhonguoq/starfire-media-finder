@@ -1,3 +1,22 @@
+import type {
+  Pan115FolderEnsureResult,
+  Pan115SeasonPackItemInput,
+  Pan115SeasonPackItemResult,
+  Pan115SeasonPackSaveRequest,
+  Pan115SeasonPackSaveResult
+} from "./adapters/pan115.js";
+import type { ParsedSeriesInfo, SeasonPackGroup } from "./search/series.js";
+
+export type {
+  Pan115FolderEnsureResult,
+  Pan115SeasonPackItemInput,
+  Pan115SeasonPackItemResult,
+  Pan115SeasonPackSaveRequest,
+  Pan115SeasonPackSaveResult,
+  ParsedSeriesInfo,
+  SeasonPackGroup
+};
+
 export type MediaType = "movie" | "tv" | "anime" | "documentary" | "niche" | "unknown";
 
 export type ResourceSourceType = "pan115" | "baidu" | "magnet" | "ed2k" | "quark" | "other";
@@ -11,6 +30,8 @@ export interface MediaIntent {
   year?: number;
   season?: number;
   episode?: number;
+  episodeFrom?: number;
+  episodeTo?: number;
   preferredResolution?: "4K" | "1080p" | "720p" | "REMUX" | "HDR";
   preferredSubtitle?: "zh-CN" | "zh-TW" | "bilingual" | "raw";
   includeNiche?: boolean;
@@ -38,6 +59,8 @@ export interface SearchQueryOptions {
   mediaType?: MediaType;
   year?: number;
   season?: number;
+  episodeFrom?: number;
+  episodeTo?: number;
   preferredResolution?: MediaIntent["preferredResolution"];
   sourceFilter?: ResourceSourceType[];
   maxResults?: number;
@@ -69,6 +92,8 @@ export interface ResourceCandidate {
   sizeBytes?: number;
   sizeLabel: string;
   fileCount?: number;
+  fileNames?: string[];
+  fileListTruncated?: boolean;
   resolutionTags: string[];
   subtitleTags: string[];
   similarityScore: number;
@@ -85,6 +110,7 @@ export interface SearchAggregationResult {
   metadata: MediaMetadata | null;
   metadataWarnings: string[];
   candidates: ResourceCandidate[];
+  seasonGroups: SeasonPackGroup[];
   totalRawCount: number;
   filteredOutCount: number;
   providerErrors: Array<{ provider: string; message: string }>;
@@ -145,6 +171,8 @@ export interface Pan115ShareSaveRequest {
   shareUrl: string;
   extractCode?: string;
   targetCid?: string;
+  episodeFrom?: number;
+  episodeTo?: number;
 }
 
 export interface Pan115ShareSaveResult {
@@ -154,6 +182,8 @@ export interface Pan115ShareSaveResult {
   targetCid: string;
   shareTitle?: string;
   receivedCount: number;
+  skippedCount?: number;
+  filteredByEpisodeRange?: boolean;
   itemNames: string[];
   errorCode?: string;
   message: string;

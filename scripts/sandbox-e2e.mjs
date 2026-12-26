@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -54,7 +54,8 @@ async function main() {
     const entry = installedList.find((p) => p.name === "starfire-media-finder");
     assert.ok(entry, "starfire-media-finder must appear in `agy plugin list --json` after install");
     assert.equal(entry.enabled, true, "Installed plugin must be enabled by default");
-    assert.equal(entry.version, "1.0.0", "Installed version must match manifest");
+    const expectedVersion = JSON.parse(readFileSync(join(SOURCE_PLUGIN_DIR, "plugin.json"), "utf8")).version;
+    assert.equal(entry.version, expectedVersion, "Installed version must match manifest");
     assert.ok(Array.isArray(entry.skills) && entry.skills.includes("media-find"), "media-find skill must be registered");
     assert.ok(
       typeof entry.path === "string" && entry.path.startsWith(sandboxHome),
@@ -91,10 +92,13 @@ async function main() {
         "add_115_offline_task",
         "check_115_qr_login",
         "check_adapter_status",
+        "list_115_folders",
         "list_115_offline_tasks",
         "resolve_media_metadata",
+        "save_115_season_pack",
         "save_115_share_link",
         "search_media_resources",
+        "set_115_default_folder",
         "start_115_qr_login",
         "transfer_to_baidu"
       ]);
@@ -140,6 +144,19 @@ async function main() {
       })
     );
     assert.equal(gateAsk.decision, "force_ask");
+
+    const gateSeasonAsk = JSON.parse(
+      execFileSync(process.execPath, ["./scripts/write-gate.mjs"], {
+        cwd: installedDir,
+        env: sandboxEnv,
+        input: JSON.stringify({
+          hookEventName: "PreToolUse",
+          toolCall: { name: "save_115_season_pack", args: { packId: "season-01" } }
+        }),
+        encoding: "utf8"
+      })
+    );
+    assert.equal(gateSeasonAsk.decision, "force_ask");
 
     const gateDeny = JSON.parse(
       execFileSync(process.execPath, ["./scripts/write-gate.mjs"], {

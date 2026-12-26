@@ -1,6 +1,6 @@
 import type { Pan115ShareInspectResult } from "../adapters/pan115.js";
 import type { MetadataService } from "../metadata/service.js";
-import type { ResourceCandidate, SearchAggregationResult, SearchQueryOptions } from "../types.js";
+import type { MediaIntent, MediaMetadata, ResourceCandidate, SearchAggregationResult, SearchQueryOptions } from "../types.js";
 import {
   assessCandidateRisk,
   extractResolutionTags,
@@ -10,6 +10,7 @@ import {
   formatBytes
 } from "./filter.js";
 import type { SearchProvider } from "./pansou.js";
+import { buildSeasonPacks, type RememberedFolderHint } from "./series.js";
 
 export type Pan115ShareInspector = (
   shareUrl: string,
@@ -177,6 +178,13 @@ export class SearchAggregator {
         updated.fileCount = info.fileCount;
       }
 
+      if (info.fileNames && info.fileNames.length > 0) {
+        updated.fileNames = info.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30);
+      }
+      if (info.fileListTruncated !== undefined) {
+        updated.fileListTruncated = info.fileListTruncated;
+      }
+
       // Re-run security/risk assessment against newly discovered share title, size, and fileNames!
       const reassessed = assessCandidateRisk(
         {
@@ -212,7 +220,17 @@ export class SearchAggregator {
     return { candidates: reindexed, deadCount };
   }
 
-  async search(options: SearchQueryOptions): Promise<SearchAggregationResult> {
+  async search(
+    options: SearchQueryOptions,
+    runtimeContext?: {
+      rememberedFolders?: ReadonlyMap<number, RememberedFolderHint>;
+      lookupRememberedFolders?: (
+        metadata: MediaMetadata | null,
+        intent: MediaIntent
+      ) => ReadonlyMap<number, RememberedFolderHint>;
+      defaultRootLabel?: string;
+    }
+  ): Promise<SearchAggregationResult> {
     const resolved = await this.metadataService.resolve(options.query, {
       mediaType: options.mediaType,
       year: options.year,
@@ -279,11 +297,28 @@ export class SearchAggregator {
       candidates = sliced.map((c, idx) => ({ ...c, index: idx + 1 }));
     }
 
+    const rememberedFolders =
+      runtimeContext?.rememberedFolders ??
+      runtimeContext?.lookupRememberedFolders?.(resolved.primary, intent);
+
+    const seasonGroups = buildSeasonPacks({
+      seriesTitle: resolved.primary?.title ?? intent.cleanedTitle,
+      mediaType: resolved.primary?.mediaType ?? intent.mediaType,
+      requestedSeason: options.season ?? intent.season,
+      episodeFrom: options.episodeFrom ?? intent.episodeFrom,
+      episodeTo: options.episodeTo ?? intent.episodeTo,
+      rememberedFolders,
+      defaultRootLabel: runtimeContext?.defaultRootLabel,
+      candidates,
+      episodeCountHint: resolved.primary?.episodeCount
+    });
+
     return {
       intent,
       metadata: resolved.primary,
       metadataWarnings: resolved.warnings,
       candidates,
+      seasonGroups,
       totalRawCount: rawItems.length,
       filteredOutCount,
       providerErrors,

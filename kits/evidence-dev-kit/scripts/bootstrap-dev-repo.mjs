@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { cpSync, existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -18,7 +18,7 @@ function main() {
         "",
         "Copies kits/evidence-dev-kit into <target-repo-dir>/kits/evidence-dev-kit,",
         "registers it via <target-repo-dir>/.agents/plugins.json, and creates starter",
-        "docs/SPEC.md & docs/RTM.md if missing."
+        "dev-hot-reload.json, docs/SPEC.md & docs/RTM.md if missing."
       ].join("\n")
     );
     return;
@@ -52,6 +52,40 @@ function main() {
     );
   }
 
+  const hotReloadPath = resolve(targetRoot, "dev-hot-reload.json");
+  if (!existsSync(hotReloadPath)) {
+    const rawName = basename(targetRoot)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "my-plugin";
+    writeFileSync(
+      hotReloadPath,
+      JSON.stringify(
+        {
+          pluginName: rawName,
+          pluginDir: `plugins/${rawName}`,
+          sandboxName: `${rawName}-dev-sandbox`,
+          sandboxEnvVar: "DEV_HOT_RELOAD_SANDBOX",
+          mcpServerKey: "api",
+          mcpTargetScript: "scripts/mcp-server.mjs",
+          esbuildTargets: [
+            {
+              label: "mcp-server.mjs",
+              entry: "src/index.ts",
+              outfile: `plugins/${rawName}/scripts/mcp-server.mjs`
+            }
+          ],
+          watchAssetDirs: [".", "rules", "scripts"],
+          mcpEnv: {},
+          dataDirEnvVar: "PLUGIN_DATA"
+        },
+        null,
+        2
+      ) + "\n",
+      "utf8"
+    );
+  }
+
   const specPath = resolve(docsDir, "SPEC.md");
   if (!existsSync(specPath)) {
     writeFileSync(
@@ -71,6 +105,8 @@ function main() {
   }
 
   console.log(`[evidence-dev-kit] Bootstrapped evidence-driven dev mode in ${targetRoot}`);
+  console.log("  Zero-restart dev watch : node kits/evidence-dev-kit/scripts/hot-reload-watch.mjs");
+  console.log("  Launch isolated agy    : node kits/evidence-dev-kit/scripts/hot-reload-agy.mjs");
 }
 
 main();

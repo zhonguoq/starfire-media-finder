@@ -6,15 +6,19 @@ import { createMediaFinderServer } from "../src/server.js";
 import { MemorySecretStore } from "../src/security/keychain.js";
 import { MCP_APP_MIME_TYPE, RESULTS_CARD_RESOURCE_URI } from "../src/ui/card-html.js";
 
-describe("REQ-05, REQ-06, REQ-07: MCP Server protocol, MCP App resource & response redaction", () => {
-  it("lists all 9 tools and 1 MCP App UI resource, executes search, checks 115 QR/share tools, and renders HTML card", async () => {
+describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, season packs & redaction", () => {
+  it("lists all 10 tools and 1 MCP App UI resource, executes search, auto-returns QR link (openBrowser:false) on missing auth, and renders HTML card", async () => {
     const secretStore = new MemorySecretStore({
       TMDB_API_KEY: "top-secret-tmdb-key-do-not-leak"
     });
+    let openBrowserCalls = 0;
 
     const { server, pan115AuthManager } = createMediaFinderServer({
       secretStore,
-      openBrowserImpl: async () => false,
+      openBrowserImpl: async () => {
+        openBrowserCalls += 1;
+        return true;
+      },
       startTunnelImpl: async () => ({
         publicOrigin: "https://mcp-tunnel-test-1.app.lhr.life",
         stop: async () => {}
@@ -68,10 +72,13 @@ describe("REQ-05, REQ-06, REQ-07: MCP Server protocol, MCP App resource & respon
         "add_115_offline_task",
         "check_115_qr_login",
         "check_adapter_status",
+        "list_115_folders",
         "list_115_offline_tasks",
         "resolve_media_metadata",
+        "save_115_season_pack",
         "save_115_share_link",
         "search_media_resources",
+        "set_115_default_folder",
         "start_115_qr_login",
         "transfer_to_baidu"
       ]);
@@ -159,7 +166,24 @@ describe("REQ-05, REQ-06, REQ-07: MCP Server protocol, MCP App resource & respon
       expect(shareRes.isError).toBe(true);
       const shareText = (shareRes.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
       expect(shareText).toContain("MISSING_CREDENTIALS");
-      expect(shareText).toContain("start_115_qr_login");
+      expect(shareText).toContain("未弹出浏览器");
+      const firstQrUrl = (shareRes.structuredContent as { qrLogin?: { loginUrl?: string } })?.qrLogin?.loginUrl;
+      expect(firstQrUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/\?s=/);
+      expect(shareText).toContain(firstQrUrl!);
+      expect(openBrowserCalls).toBe(0);
+
+      // Second unauthenticated 115 call MUST reuse the exact same active QR session URL and still never open browser
+      const listResAutoQr = await client.callTool({
+        name: "list_115_offline_tasks",
+        arguments: {}
+      });
+      expect(listResAutoQr.isError).toBe(true);
+      const listText = (listResAutoQr.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(listText).toContain("已复用进行中的扫码链接");
+      expect((listResAutoQr.structuredContent as { qrLogin?: { loginUrl?: string } })?.qrLogin?.loginUrl).toBe(
+        firstQrUrl
+      );
+      expect(openBrowserCalls).toBe(0);
 
       // REQ-13: candidateIndex lookup on save_115_share_link, add_115_offline_task, transfer_to_baidu
       const structured = searchRes.structuredContent as {
@@ -320,6 +344,637 @@ describe("REQ-05, REQ-06, REQ-07: MCP Server protocol, MCP App resource & respon
     } finally {
       await client.close();
       await server.close();
+    }
+  });
+
+  it("REQ-16 & REQ-17: organizes scattered TV episodes into seasonGroups, renders Season Pack UI card, and transfers pack to one 115 folder", async () => {
+    const secretStore = new MemorySecretStore({
+      TMDB_API_KEY: "test-tmdb-tv-key",
+      PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+    });
+    const receivedCids: string[] = [];
+
+    const { server } = createMediaFinderServer({
+      secretStore,
+      providers: [
+        {
+          name: "mock-tv",
+          async search() {
+            return [
+              {
+                provider: "mock-tv",
+                title: "三体 S01E01-E12 1080p 简中",
+                url: "https://115.com/s/swep0112?password=aaaa",
+                extractCode: "aaaa"
+              },
+              {
+                provider: "mock-tv",
+                title: "三体 S01E13-E24 1080p 简中",
+                url: "https://115cdn.com/s/swep1324?password=bbbb",
+                extractCode: "bbbb"
+              }
+            ];
+          }
+        }
+      ],
+      fetchImpl: async (url: string, init?: RequestInit) => {
+        if (url.includes("api.themoviedb.org")) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 108545,
+                  name: "三体",
+                  original_name: "Three-Body",
+                  first_air_date: "2023-01-15",
+                  overview: "地球文明与三体文明的首次接触。"
+                }
+              ]
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        }
+        if (url.includes("/files?") && url.includes("cid=0")) {
+          return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+        }
+        if (url.includes("/files/add")) {
+          const body = new URLSearchParams(String(init?.body ?? ""));
+          return new Response(
+            JSON.stringify({ state: true, cid: body.get("cname") === "Season 01" ? "8802" : "8801" }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/files?") && url.includes("cid=8801")) {
+          return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+        }
+        if (url.includes("/share/snap")) {
+          return new Response(
+            JSON.stringify({
+              state: true,
+              data: { shareinfo: { share_title: "三体分段" }, list: [{ fid: "701", n: "ep.mkv" }] }
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/share/receive")) {
+          const body = new URLSearchParams(String(init?.body ?? ""));
+          receivedCids.push(body.get("cid") ?? "");
+          return new Response(JSON.stringify({ state: true }), { status: 200 });
+        }
+        return new Response("{}", { status: 404 });
+      }
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "starfire-season-test", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const searchRes = await client.callTool({
+        name: "search_media_resources",
+        arguments: { query: "三体 第一季", mediaType: "tv", season: 1 }
+      });
+      const md = (searchRes.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(md).toContain("按季整理与一键打包方案");
+      expect(md).toContain("/三体/Season 01");
+      expect(md).toContain("season-01");
+
+      const structured = searchRes.structuredContent as {
+        seasonGroups: Array<{ packId: string; candidateIndices: number[] }>;
+      };
+      expect(structured.seasonGroups).toHaveLength(1);
+      expect(structured.seasonGroups[0]?.candidateIndices).toHaveLength(2);
+
+      // Verify MCP App HTML card renders the Season Pack section, escapes XSS, and exercises real click handler in node:vm
+      const cardRes = await client.readResource({ uri: RESULTS_CARD_RESOURCE_URI });
+      const htmlText = (cardRes.contents[0] as { text?: string }).text ?? "";
+      const scriptMatch = htmlText.match(/<script>([\s\S]*?)<\/script>/);
+      const postedMessages: Array<{ method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }> = [];
+      const toastEl = { textContent: "", classList: { add: () => {} } };
+      let seasonBtnHandler: (() => void) | null = null;
+      const fakeRoot = {
+        innerHTML: "",
+        querySelectorAll: () => [
+          {
+            getAttribute: (attr: string) =>
+              attr === "data-action" ? "pan115-season-pack" : attr === "data-pack-id" ? "season-01" : null,
+            addEventListener: (_evt: string, fn: () => void) => {
+              seasonBtnHandler = fn;
+            }
+          }
+        ]
+      };
+      const fakeWindow: Record<string, unknown> = {
+        addEventListener: () => {},
+        parent: { postMessage: (msg: { method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }) => postedMessages.push(msg) }
+      };
+      runInNewContext(scriptMatch![1]!, {
+        window: fakeWindow,
+        document: {
+          getElementById: (id: string) => (id === "app" ? fakeRoot : id === "status-toast" ? toastEl : null)
+        },
+        navigator: { clipboard: { writeText: async () => {} } }
+      });
+      expect(fakeRoot.innerHTML).toContain("一键转存整季至同目录");
+      expect(fakeRoot.innerHTML).toContain('data-pack-id="season-01"');
+      expect(seasonBtnHandler).not.toBeNull();
+      seasonBtnHandler!();
+      const callMsg = postedMessages.find((m) => m.method === "tools/call");
+      expect(callMsg?.params?.name).toBe("save_115_season_pack");
+      expect(callMsg?.params?.arguments?.folderPath).toBe("/三体/Season 01");
+      expect(callMsg?.params?.arguments?.confirmedManualReview).toBeUndefined();
+
+      // Reject explicit args.items with Baidu URL or high-risk .exe payload
+      const badBaiduPack = await client.callTool({
+        name: "save_115_season_pack",
+        arguments: { folderPath: "/T/S01", items: [{ url: "https://pan.baidu.com/s/1abc", label: "ep1" }] }
+      });
+      expect(badBaiduPack.isError).toBe(true);
+      expect((badBaiduPack.content as Array<{ type: string; text: string }>)[0]?.text ?? "").toContain("非 115 渠道");
+
+      const badExePack = await client.callTool({
+        name: "save_115_season_pack",
+        arguments: { folderPath: "/T/S01", items: [{ url: "https://115.com/s/swbad", label: "播放器.exe" }] }
+      });
+      expect(badExePack.isError).toBe(true);
+      expect((badExePack.content as Array<{ type: string; text: string }>)[0]?.text ?? "").toContain("高风险");
+
+      // Execute save_115_season_pack by packId -> both scattered shares land in cid=8802
+      const packRes = await client.callTool({
+        name: "save_115_season_pack",
+        arguments: { packId: "season-01" }
+      });
+      expect(packRes.isError).toBe(false);
+      const packJson = JSON.parse(
+        (packRes.content as Array<{ type: string; text: string }>)[0]?.text ?? "{}"
+      ) as { ok: boolean; targetCid: string; succeededCount: number; folderPath: string };
+      expect(packJson.ok).toBe(true);
+      expect(packJson.targetCid).toBe("8802");
+      expect(packJson.folderPath).toBe("/三体/Season 01");
+      expect(packJson.succeededCount).toBe(2);
+      expect(receivedCids).toEqual(["8802", "8802"]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("REQ-15: auto-QR works for save_115_season_pack, add_115_offline_task, COOKIE_EXPIRED, local->tunnel switch, and pan115DefaultRemoteAccess='tunnel'", async () => {
+    let openBrowserCalls = 0;
+    const store = new MemorySecretStore({
+      PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+    });
+    const { server, pan115AuthManager } = createMediaFinderServer({
+      secretStore: store,
+      config: {
+        pansouBaseUrl: undefined,
+        customSearchProviders: [],
+        bangumiUserAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://example.com)",
+        enableNicheProvider: false,
+        pan115DefaultCid: "0",
+        pan115DefaultRemoteAccess: "tunnel",
+        baiduDefaultTargetPath: "/StarfireDownloads",
+        metadataCacheTtlMs: 60000,
+        httpTimeoutMs: 5000,
+        pansouTimeoutMs: 5000,
+        keychainServiceName: "test-svc"
+      },
+      openBrowserImpl: async () => {
+        openBrowserCalls += 1;
+        return true;
+      },
+      startTunnelImpl: async () => ({
+        publicOrigin: "https://auto-qr-tunnel.app.lhr.life",
+        stop: async () => {}
+      }),
+      fetchImpl: async (url: string) => {
+        if (url.includes("qrcodeapi.115.com/api/1.0/")) {
+          return new Response(
+            JSON.stringify({ state: 1, data: { uid: "auto-qr-1", time: 1, sign: "sig", qrcode: "https://115.com/scan/dg-auto-1" } }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("qrcodeapi.115.com/get/status/")) {
+          return new Response(JSON.stringify({ state: 1, data: { status: 0 } }), { status: 200 });
+        }
+        // Simulate expired cookie across 115 endpoints
+        return new Response(JSON.stringify({ state: false, errno: 99, error: "请重新登录" }), { status: 200 });
+      }
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "starfire-autoqr-test", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const seasonExpired = await client.callTool({
+        name: "save_115_season_pack",
+        arguments: { folderPath: "/T/S01", items: [{ url: "https://115.com/s/swtest1" }] }
+      });
+      expect(seasonExpired.isError).toBe(true);
+      const tunnelUrl = (seasonExpired.structuredContent as { qrLogin?: { publicLoginUrl?: string; remoteAccess?: string } })?.qrLogin?.publicLoginUrl;
+      expect(tunnelUrl).toMatch(/^https:\/\/auto-qr-tunnel\.app\.lhr\.life\/\?s=/);
+      expect(openBrowserCalls).toBe(0);
+
+      // Switching remoteAccess to 'local' starts a fresh local session instead of reusing tunnel session
+      const offlineLocal = await client.callTool({
+        name: "add_115_offline_task",
+        arguments: { urls: ["magnet:?xt=urn:btih:1234567890abcdef"], remoteAccess: "local" }
+      });
+      expect(offlineLocal.isError).toBe(true);
+      const localQr = (offlineLocal.structuredContent as { qrLogin?: { loginUrl?: string; remoteAccess?: string } })?.qrLogin;
+      expect(localQr?.remoteAccess).toBe("local");
+      expect(localQr?.loginUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/\?s=/);
+      expect(openBrowserCalls).toBe(0);
+    } finally {
+      await pan115AuthManager.closeActiveSession();
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it("REQ-18 & REQ-19: prompts once for 115 default root folder, saves it immediately, and reuses existing series folder for '第2集之后' catch-up", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dataDir = mkdtempSync(join(tmpdir(), "starfire-v12-mcp-"));
+    const receiveCalls: Array<{ cid: string; fileId: string }> = [];
+    let folderAddCalls = 0;
+
+    try {
+      const store = new MemorySecretStore({
+        TMDB_API_KEY: "test-tmdb-key",
+        PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+      });
+      const { server, pan115AuthManager } = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          dataDir,
+          pansouBaseUrl: undefined,
+          customSearchProviders: [],
+          bangumiUserAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://example.com)",
+          enableNicheProvider: false,
+          pan115DefaultCid: "0",
+          pan115RootConfigured: false,
+          pan115DefaultFolderLabel: "/",
+          pan115DefaultRemoteAccess: "local",
+          baiduDefaultTargetPath: "/StarfireDownloads",
+          metadataCacheTtlMs: 60000,
+          httpTimeoutMs: 5000,
+          pansouTimeoutMs: 5000,
+          keychainServiceName: "test-svc"
+        },
+        providers: [
+          {
+            name: "mock-ongoing",
+            async search() {
+              return [
+                {
+                  provider: "mock-ongoing",
+                  title: "三体 S01E01-E02 1080p",
+                  url: "https://115.com/s/swep12?password=aaaa",
+                  extractCode: "aaaa"
+                },
+                {
+                  provider: "mock-ongoing",
+                  title: "三体 更新至4集 1080p",
+                  url: "https://115.com/s/swep14?password=bbbb",
+                  extractCode: "bbbb"
+                }
+              ];
+            }
+          }
+        ],
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("api.themoviedb.org")) {
+            return new Response(
+              JSON.stringify({
+                results: [
+                  { id: 108545, name: "三体", original_name: "Three-Body", first_air_date: "2023-01-15", overview: "" }
+                ]
+              }),
+              { status: 200 }
+            );
+          }
+          if (url.includes("/files?") && url.includes("cid=0")) {
+            return new Response(
+              JSON.stringify({ state: true, data: [{ cid: "900", n: "追剧" }, { cid: "901", n: "电影" }] }),
+              { status: 200 }
+            );
+          }
+          if (url.includes("/files?") && url.includes("cid=900")) {
+            return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+          }
+          if (url.includes("/files?") && url.includes("cid=910")) {
+            return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+          }
+          if (url.includes("/files?") && url.includes("cid=920")) {
+            return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+          }
+          if (url.includes("/files/add")) {
+            folderAddCalls += 1;
+            const cname = new URLSearchParams(String(init?.body ?? "")).get("cname");
+            return new Response(
+              JSON.stringify({ state: true, cid: cname === "Season 01" ? "920" : "910" }),
+              { status: 200 }
+            );
+          }
+          if (url.includes("/share/snap") && url.includes("swep12")) {
+            return new Response(
+              JSON.stringify({
+                state: true,
+                data: {
+                  count: 2,
+                  list: [
+                    { fid: "101", n: "Three.Body.S01E01.mkv" },
+                    { fid: "102", n: "Three.Body.S01E02.mkv" }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          if (url.includes("/share/snap") && url.includes("swep14")) {
+            return new Response(
+              JSON.stringify({
+                state: true,
+                data: {
+                  count: 4,
+                  list: [
+                    { fid: "201", n: "Three.Body.S01E01.mkv" },
+                    { fid: "202", n: "Three.Body.S01E02.mkv" },
+                    { fid: "203", n: "Three.Body.S01E03.mkv" },
+                    { fid: "204", n: "Three.Body.S01E04.mkv" }
+                  ]
+                }
+              }),
+              { status: 200 }
+            );
+          }
+          if (url.includes("/share/receive")) {
+            const body = new URLSearchParams(String(init?.body ?? ""));
+            receiveCalls.push({ cid: body.get("cid") ?? "", fileId: body.get("file_id") ?? "" });
+            return new Response(JSON.stringify({ state: true }), { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        }
+      });
+
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "starfire-v12-test", version: "1.0.0" });
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      try {
+        // 1. Initial transfer before default root folder is configured -> returns NEEDS_DEFAULT_FOLDER_SETUP with real root folders
+        const firstSearch = await client.callTool({
+          name: "search_media_resources",
+          arguments: { query: "三体 第一季" }
+        });
+        expect((firstSearch.content as Array<{ text: string }>)[0]?.text ?? "").toContain("season-01");
+
+        const needsSetup = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: { packId: "season-01" }
+        });
+        expect(needsSetup.isError).toBe(false);
+        const setupJson = needsSetup.structuredContent as {
+          code?: string;
+          rootFolders?: Array<{ cid: string; name: string }>;
+        };
+        expect(setupJson.code).toBe("NEEDS_DEFAULT_FOLDER_SETUP");
+        expect(setupJson.rootFolders?.map((f) => f.name)).toEqual(["追剧", "电影"]);
+
+        // 2. list_115_folders exposes current default folder status cleanly
+        const listFoldersRes = await client.callTool({ name: "list_115_folders", arguments: {} });
+        expect((listFoldersRes.structuredContent as { defaultFolder?: { configured: boolean } })?.defaultFolder?.configured).toBe(false);
+
+        // 3. User chooses /追剧 (cid=900) once via set_115_default_folder -> saved immediately without restart
+        const setRes = await client.callTool({
+          name: "set_115_default_folder",
+          arguments: { cid: "900", folderLabel: "/追剧" }
+        });
+        expect(setRes.isError).not.toBe(true);
+        expect((setRes.structuredContent as { pan115RootConfigured?: boolean; pan115DefaultCid?: string })?.pan115RootConfigured).toBe(true);
+        expect((setRes.structuredContent as { pan115DefaultCid?: string })?.pan115DefaultCid).toBe("900");
+
+        // 4. First transfer now proceeds silently without re-asking, creates /追剧/三体/Season 01 (cid=920)
+        const firstTransfer = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: { packId: "season-01" }
+        });
+        expect(firstTransfer.isError).toBe(false);
+        const ftJson = firstTransfer.structuredContent as { ok: boolean; targetCid: string };
+        expect(ftJson.ok).toBe(true);
+        expect(ftJson.targetCid).toBe("920");
+        expect(folderAddCalls).toBe(2);
+
+        // 5. Weeks later: user asks for "三体 第2集之后 所有的内容" -> reuses cid=920, skips E01-E02, creates ZERO new folders!
+        const catchupSearch = await client.callTool({
+          name: "search_media_resources",
+          arguments: { query: "三体 第2集之后 所有的内容" }
+        });
+        const catchupStruct = catchupSearch.structuredContent as {
+          seasonGroups: Array<{
+            packId: string;
+            reusingExistingFolder?: boolean;
+            existingTargetCid?: string;
+            episodeFrom?: number;
+            displayFolderPath?: string;
+          }>;
+        };
+        expect(catchupStruct.seasonGroups[0]?.reusingExistingFolder).toBe(true);
+        expect(catchupStruct.seasonGroups[0]?.existingTargetCid).toBe("920");
+        expect(catchupStruct.seasonGroups[0]?.episodeFrom).toBe(3);
+        expect(catchupStruct.seasonGroups[0]?.displayFolderPath).toBe("/追剧/三体/Season 01");
+
+        const catchupTransfer = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: { packId: "season-01" }
+        });
+        expect(catchupTransfer.isError).toBe(false);
+        const ctJson = catchupTransfer.structuredContent as {
+          ok: boolean;
+          targetCid: string;
+          reusedExistingCid?: boolean;
+        };
+        expect(ctJson.ok).toBe(true);
+        expect(ctJson.targetCid).toBe("920");
+        expect(ctJson.reusedExistingCid).toBe(true);
+        expect(folderAddCalls).toBe(2); // NO duplicate folders created!
+        // Catch-up call transferred ONLY file_ids 203,204 (E03,E04) into cid=920!
+        expect(receiveCalls[receiveCalls.length - 1]).toEqual({ cid: "920", fileId: "203,204" });
+
+        // F6: Reject invalid/nested/secret createFolderName & folderLabel; reject non-numeric existingTargetCid (F7)
+        const dotCreate = await client.callTool({
+          name: "set_115_default_folder",
+          arguments: { createFolderName: "..." }
+        });
+        expect(dotCreate.isError).toBe(true);
+
+        const nestedCreate = await client.callTool({
+          name: "set_115_default_folder",
+          arguments: { createFolderName: "追剧/子目录" }
+        });
+        expect(nestedCreate.isError).toBe(true);
+
+        const secretLabel = await client.callTool({
+          name: "set_115_default_folder",
+          arguments: { cid: "0", folderLabel: "BDUSS=SECRET_LEAK_123" }
+        });
+        expect(secretLabel.isError).toBe(true);
+
+        const badExistingCid = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: { existingTargetCid: "bad-cid", folderPath: "/T/S01", items: [{ url: "https://115.com/s/swep14" }] }
+        });
+        expect(badExistingCid.isError).toBe(true);
+
+        // F1: Explicitly test stale CID recovery with non-root defaultCid=900 (/追剧) -> ZERO double-nesting (/追剧/追剧)!
+        const createdParents: Array<{ pid: string | null; cname: string | null }> = [];
+        const staleStore = new MemorySecretStore({
+          TMDB_API_KEY: "test-tmdb-key",
+          PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+        });
+        const staleDir = mkdtempSync(join(tmpdir(), "starfire-stale-f1-"));
+        try {
+          const { server: s2, pan115AuthManager: m2 } = createMediaFinderServer({
+            secretStore: staleStore,
+            config: {
+              dataDir: staleDir,
+              pansouBaseUrl: undefined,
+              customSearchProviders: [],
+              bangumiUserAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://example.com)",
+              enableNicheProvider: false,
+              pan115DefaultCid: "900",
+              pan115RootConfigured: true,
+              pan115DefaultFolderLabel: "/追剧",
+              pan115DefaultRemoteAccess: "local",
+              baiduDefaultTargetPath: "/StarfireDownloads",
+              metadataCacheTtlMs: 60000,
+              httpTimeoutMs: 5000,
+              pansouTimeoutMs: 5000,
+              keychainServiceName: "test-svc"
+            },
+            providers: [
+              {
+                name: "mock-f1",
+                async search() {
+                  return [{ provider: "mock-f1", title: "三体 合集", url: "https://115.com/s/swf1?password=abcd", extractCode: "abcd" }];
+                }
+              }
+            ],
+            fetchImpl: async (url: string, init?: RequestInit) => {
+              if (url.includes("api.themoviedb.org")) {
+                return new Response(JSON.stringify({ results: [{ id: 108545, name: "三体", original_name: "Three-Body", first_air_date: "2023-01-15", overview: "" }] }), { status: 200 });
+              }
+              if (url.includes("/files?") && url.includes("cid=920")) {
+                return new Response(JSON.stringify({ state: false, errno: 50038, error: "目录不存在" }), { status: 200 });
+              }
+              if (url.includes("/files?")) {
+                return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+              }
+              if (url.includes("/files/add")) {
+                const b = new URLSearchParams(String(init?.body ?? ""));
+                createdParents.push({ pid: b.get("pid"), cname: b.get("cname") });
+                return new Response(JSON.stringify({ state: true, cid: b.get("cname") === "Season 01" ? "952" : "951" }), { status: 200 });
+              }
+              if (url.includes("/share/snap")) {
+                return new Response(JSON.stringify({ state: true, data: { count: 1, list: [{ fid: "301", n: "Three.Body.S01E05.mkv" }] } }), { status: 200 });
+              }
+              if (url.includes("/share/receive")) {
+                return new Response(JSON.stringify({ state: true }), { status: 200 });
+              }
+              return new Response("{}", { status: 404 });
+            }
+          });
+          const [cT2, sT2] = InMemoryTransport.createLinkedPair();
+          const c2 = new Client({ name: "starfire-f1-client", version: "1.0.0" });
+          await Promise.all([s2.connect(sT2), c2.connect(cT2)]);
+          try {
+            await c2.callTool({ name: "search_media_resources", arguments: { query: "三体 第一季" } });
+            // Pass stale cid=920 + full display path -> MUST strip /追剧 and create /三体/Season 01 directly under pid=900!
+            const staleSave = await c2.callTool({
+              name: "save_115_season_pack",
+              arguments: {
+                existingTargetCid: "920",
+                folderPath: "/追剧/三体/Season 01",
+                items: [{ url: "https://115.com/s/swf1?password=abcd", label: "分享合集" }]
+              }
+            });
+            expect(staleSave.isError).toBe(false);
+            expect(createdParents).toEqual([
+              { pid: "900", cname: "三体" },
+              { pid: "951", cname: "Season 01" }
+            ]);
+          } finally {
+            await m2.closeActiveSession();
+            await c2.close();
+            await s2.close();
+          }
+          // F13: Episode 5 extracted from itemNames even though item.label had no episode number!
+          const { SeriesFolderStore } = await import("../src/storage/series-folders.js");
+          const savedRec = new SeriesFolderStore(staleDir).find({ externalId: "tmdb:tv:108545", seriesTitle: "三体", seasonNumber: 1 });
+          expect(savedRec?.transferredEpisodes).toEqual([5]);
+          expect(savedRec?.relativeFolderPath).toBe("/三体/Season 01");
+          expect(savedRec?.folderPath).toBe("/追剧/三体/Season 01");
+        } finally {
+          rmSync(staleDir, { recursive: true, force: true });
+        }
+
+        // F3: Open API-only add_115_offline_task succeeds even when dataDir is set and pan115RootConfigured=false
+        const oaDir = mkdtempSync(join(tmpdir(), "starfire-oa-f3-"));
+        try {
+          const oaStore = new MemorySecretStore({ PAN115_ACCESS_TOKEN: "oa-token-only" });
+          const { server: s3, pan115AuthManager: m3 } = createMediaFinderServer({
+            secretStore: oaStore,
+            config: {
+              dataDir: oaDir,
+              pansouBaseUrl: undefined,
+              customSearchProviders: [],
+              bangumiUserAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://example.com)",
+              enableNicheProvider: false,
+              pan115DefaultCid: "0",
+              pan115RootConfigured: false,
+              pan115DefaultFolderLabel: "/",
+              pan115DefaultRemoteAccess: "local",
+              baiduDefaultTargetPath: "/StarfireDownloads",
+              metadataCacheTtlMs: 60000,
+              httpTimeoutMs: 5000,
+              pansouTimeoutMs: 5000,
+              keychainServiceName: "test-svc"
+            },
+            fetchImpl: async (url: string) => {
+              if (url.includes("/open/offline/add_task_urls")) {
+                return new Response(JSON.stringify({ state: true, data: [{ state: true, task_id: "oa-task-1" }] }), { status: 200 });
+              }
+              return new Response("{}", { status: 404 });
+            }
+          });
+          const [cT3, sT3] = InMemoryTransport.createLinkedPair();
+          const c3 = new Client({ name: "starfire-f3-client", version: "1.0.0" });
+          await Promise.all([s3.connect(sT3), c3.connect(cT3)]);
+          try {
+            const oaRes = await c3.callTool({
+              name: "add_115_offline_task",
+              arguments: { urls: ["magnet:?xt=urn:btih:1234567890abcdef"] }
+            });
+            expect(oaRes.isError).toBe(false);
+            expect((oaRes.content as Array<{ text: string }>)[0]?.text ?? "").toContain("oa-task-1");
+          } finally {
+            await m3.closeActiveSession();
+            await c3.close();
+            await s3.close();
+          }
+        } finally {
+          rmSync(oaDir, { recursive: true, force: true });
+        }
+      } finally {
+        await pan115AuthManager.closeActiveSession();
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

@@ -56,4 +56,65 @@ describe("REQ-01: parseMediaIntent", () => {
     expect(hal.mediaType).toBe("movie");
     expect(hal.includeNiche).toBe(false);
   });
+
+  it("REQ-18: extracts incremental catch-up episode ranges ('第2集之后', '从第3集开始', '3-8集') without polluting cleanedTitle", () => {
+    const afterZh = parseMediaIntent("三体 第2集之后 所有的内容");
+    expect(afterZh.episodeFrom).toBe(3);
+    expect(afterZh.episodeTo).toBeUndefined();
+    expect(afterZh.episode).toBeUndefined();
+    expect(afterZh.mediaType).toBe("tv");
+    expect(afterZh.cleanedTitle).toBe("三体");
+
+    const afterChNum = parseMediaIntent("葬送的芙莉莲 第二集以后 新集数");
+    expect(afterChNum.episodeFrom).toBe(3);
+    expect(afterChNum.cleanedTitle).toBe("葬送的芙莉莲");
+
+    const fromEn = parseMediaIntent("Severance S02 E03起 1080p");
+    expect(fromEn.season).toBe(2);
+    expect(fromEn.episodeFrom).toBe(3);
+    expect(fromEn.cleanedTitle).toBe("Severance");
+
+    const range = parseMediaIntent("庆余年 第2季 3-8集");
+    expect(range.season).toBe(2);
+    expect(range.episodeFrom).toBe(3);
+    expect(range.episodeTo).toBe(8);
+    expect(range.cleanedTitle).toBe("庆余年");
+
+    const fromStart = parseMediaIntent("狂飙 从第5集开始");
+    expect(fromStart.episodeFrom).toBe(5);
+    expect(fromStart.episodeTo).toBeUndefined();
+    expect(fromStart.cleanedTitle).toBe("狂飙");
+
+    // Combined SxxEyy incremental/range phrases & 第X集-第Y集 & 更新至N集 (F2)
+    const seAfter = parseMediaIntent("Severance S02E02之后");
+    expect(seAfter.season).toBe(2);
+    expect(seAfter.episodeFrom).toBe(3);
+    expect(seAfter.cleanedTitle).toBe("Severance");
+
+    const seRange = parseMediaIntent("Severance S02E03-E08");
+    expect(seRange.season).toBe(2);
+    expect(seRange.episodeFrom).toBe(3);
+    expect(seRange.episodeTo).toBe(8);
+    expect(seRange.cleanedTitle).toBe("Severance");
+
+    const seFrom = parseMediaIntent("Severance S02E03起");
+    expect(seFrom.season).toBe(2);
+    expect(seFrom.episodeFrom).toBe(3);
+    expect(seFrom.cleanedTitle).toBe("Severance");
+
+    const seFullRange = parseMediaIntent("Severance S02E02-S02E05");
+    expect(seFullRange.season).toBe(2);
+    expect(seFullRange.episodeFrom).toBe(2);
+    expect(seFullRange.episodeTo).toBe(5);
+    expect(seFullRange.cleanedTitle).toBe("Severance");
+
+    const zhBothEp = parseMediaIntent("三体 第2集-第5集");
+    expect(zhBothEp.episodeFrom).toBe(2);
+    expect(zhBothEp.episodeTo).toBe(5);
+    expect(zhBothEp.cleanedTitle).toBe("三体");
+
+    const ongoing = parseMediaIntent("三体 更新至10集");
+    expect(ongoing.mediaType).toBe("tv");
+    expect(ongoing.cleanedTitle).toBe("三体");
+  });
 });

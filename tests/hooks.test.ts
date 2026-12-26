@@ -39,6 +39,17 @@ describe("REQ-06: Antigravity Lifecycle Hooks (PreToolUse & PostToolUse)", () =>
     expect(out115Share.decision).toBe("force_ask");
     expect(String(out115Share.reason)).toContain("save_115_share_link");
 
+    const out115Season = runHook(WRITE_GATE_SCRIPT, {
+      hookEventName: "PreToolUse",
+      toolCall: {
+        id: "toolu_115_season",
+        name: "save_115_season_pack",
+        args: { packId: "season-01", folderPath: "/三体/Season 01" }
+      }
+    });
+    expect(out115Season.decision).toBe("force_ask");
+    expect(String(out115Season.reason)).toContain("save_115_season_pack");
+
     const outBaidu = runHook(WRITE_GATE_SCRIPT, {
       hookEventName: "PreToolUse",
       toolCall: {
@@ -111,6 +122,16 @@ describe("REQ-06: Antigravity Lifecycle Hooks (PreToolUse & PostToolUse)", () =>
       }
     });
     expect(outStarfireKey.decision).toBe("deny");
+
+    const outSeasonLeak = runHook(WRITE_GATE_SCRIPT, {
+      hookEventName: "PreToolUse",
+      toolCall: {
+        id: "toolu_leak_season",
+        name: "save_115_season_pack",
+        args: { packId: "season-01", cookie: "SEID=fedcba9876543210abcd" }
+      }
+    });
+    expect(outSeasonLeak.decision).toBe("deny");
   });
 
   it("PostToolUse secret-guard leaves clean calls untouched and overwrites results when fake BDUSS/refresh_token leaks", () => {
@@ -166,5 +187,25 @@ describe("REQ-06: Antigravity Lifecycle Hooks (PreToolUse & PostToolUse)", () =>
       })
     });
     expect(cleanStatus).toEqual({});
+
+    // 19-digit numeric targetCid from save_115_season_pack & list_115_folders must NOT trigger false-positive redaction
+    const cleanSeasonResult = runHook(SECRET_GUARD_SCRIPT, {
+      hookEventName: "PostToolUse",
+      toolCall: { id: "toolu_season_ok", name: "save_115_season_pack", args: { packId: "season-01" } },
+      result: JSON.stringify({
+        ok: true,
+        targetCid: "3081928374650192837",
+        folderPath: "/三体/Season 01",
+        succeededCount: 2
+      })
+    });
+    expect(cleanSeasonResult).toEqual({});
+
+    const cleanFoldersResult = runHook(SECRET_GUARD_SCRIPT, {
+      hookEventName: "PostToolUse",
+      toolCall: { id: "toolu_folders_ok", name: "list_115_folders", args: {} },
+      result: JSON.stringify({ ok: true, folders: [{ cid: "3081928374650192837", name: "追剧" }] })
+    });
+    expect(cleanFoldersResult).toEqual({});
   });
 });

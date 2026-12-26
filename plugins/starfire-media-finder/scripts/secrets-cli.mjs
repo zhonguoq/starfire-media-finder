@@ -7,12 +7,12 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 
 // src/config.ts
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version = (env.BANGUMI_APP_VERSION || "1.0.0").trim();
+  const version = (env.BANGUMI_APP_VERSION || "1.1.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version} (${appUrl})`;
 }
@@ -28,7 +28,10 @@ function readRuntimeFileConfig(dataDir) {
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
-      pan115DefaultCid: typeof raw.pan115DefaultCid === "string" ? raw.pan115DefaultCid.trim() || void 0 : void 0,
+      pan115DefaultCid: typeof raw.pan115DefaultCid === "string" && /^\d+$/.test(raw.pan115DefaultCid.trim()) ? raw.pan115DefaultCid.trim() : void 0,
+      pan115RootConfigured: typeof raw.pan115RootConfigured === "boolean" ? raw.pan115RootConfigured : void 0,
+      pan115DefaultFolderLabel: typeof raw.pan115DefaultFolderLabel === "string" ? raw.pan115DefaultFolderLabel.trim().slice(0, 120) || void 0 : void 0,
+      pan115DefaultRemoteAccess: raw.pan115DefaultRemoteAccess === "tunnel" || raw.pan115DefaultRemoteAccess === "local" ? raw.pan115DefaultRemoteAccess : void 0,
       baiduDefaultTargetPath: typeof raw.baiduDefaultTargetPath === "string" ? raw.baiduDefaultTargetPath.trim() || void 0 : void 0,
       httpTimeoutMs: typeof raw.httpTimeoutMs === "number" && Number.isFinite(raw.httpTimeoutMs) && raw.httpTimeoutMs > 0 ? raw.httpTimeoutMs : void 0,
       pansouTimeoutMs: typeof raw.pansouTimeoutMs === "number" && Number.isFinite(raw.pansouTimeoutMs) && raw.pansouTimeoutMs > 0 ? raw.pansouTimeoutMs : void 0
@@ -44,6 +47,14 @@ function loadConfig(env = process.env) {
   const customSearchProviders = envCustomProviders.length > 0 ? envCustomProviders : fileCfg.customSearchProviders ?? [];
   const envHttpTimeout = env.STARFIRE_HTTP_TIMEOUT_MS ? Number(env.STARFIRE_HTTP_TIMEOUT_MS) : void 0;
   const envPansouTimeout = env.STARFIRE_PANSOU_TIMEOUT_MS ? Number(env.STARFIRE_PANSOU_TIMEOUT_MS) : void 0;
+  const envRemote = env.STARFIRE_PAN115_REMOTE_ACCESS?.trim().toLowerCase();
+  const pan115DefaultRemoteAccess = envRemote === "tunnel" || envRemote === "local" ? envRemote : fileCfg.pan115DefaultRemoteAccess ?? "local";
+  const envDefaultCid = env.PAN115_DEFAULT_CID?.trim();
+  const envCidValid = Boolean(envDefaultCid && /^\d+$/.test(envDefaultCid));
+  const pan115DefaultCid = envCidValid ? envDefaultCid : fileCfg.pan115DefaultCid ?? "0";
+  const pan115RootConfigured = envCidValid || fileCfg.pan115RootConfigured === true;
+  const envOverridesFileCid = envCidValid && fileCfg.pan115DefaultCid !== void 0 && envDefaultCid !== fileCfg.pan115DefaultCid;
+  const pan115DefaultFolderLabel = envOverridesFileCid ? pan115DefaultCid === "0" ? "/" : void 0 : fileCfg.pan115DefaultFolderLabel || (pan115DefaultCid === "0" ? "/" : void 0);
   return {
     dataDir,
     pansouBaseUrl: env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0,
@@ -51,7 +62,10 @@ function loadConfig(env = process.env) {
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
     nicheProviderUrl: env.STARFIRE_NICHE_PROVIDER_URL?.trim() || fileCfg.nicheProviderUrl || void 0,
-    pan115DefaultCid: env.PAN115_DEFAULT_CID?.trim() || fileCfg.pan115DefaultCid || "0",
+    pan115DefaultCid,
+    pan115RootConfigured,
+    pan115DefaultFolderLabel,
+    pan115DefaultRemoteAccess,
     baiduDefaultTargetPath: env.BAIDU_DEFAULT_TARGET_PATH?.trim() || fileCfg.baiduDefaultTargetPath || "/StarfireDownloads",
     metadataCacheTtlMs: Number(env.STARFIRE_CACHE_TTL_MS || 15 * 60 * 1e3),
     httpTimeoutMs: envHttpTimeout && Number.isFinite(envHttpTimeout) && envHttpTimeout > 0 ? envHttpTimeout : fileCfg.httpTimeoutMs ?? 1e4,

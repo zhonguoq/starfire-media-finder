@@ -370,6 +370,10 @@ export function filterAndRankCandidates(
       sizeBytes: effectiveSizeBytes,
       sizeLabel: formatBytes(effectiveSizeBytes, effectiveSizeLabel),
       fileCount: item.fileCount,
+      fileNames:
+        item.fileNames && item.fileNames.length > 0
+          ? item.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30)
+          : undefined,
       resolutionTags,
       subtitleTags,
       similarityScore,

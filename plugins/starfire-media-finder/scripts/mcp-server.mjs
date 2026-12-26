@@ -24407,7 +24407,18 @@ var Pan115QrAuthManager = class {
   }
   getStatus() {
     if (this.activeSession && !this.activeSession.closed) {
-      return this.snapshotOf(this.activeSession, false);
+      if (Date.now() < this.activeSession.expiresAtMs) {
+        return this.snapshotOf(this.activeSession, false);
+      }
+      const timedOutStatus = this.activeSession.status === "waiting" || this.activeSession.status === "scanned" ? "expired" : this.activeSession.status;
+      return {
+        ...this.snapshotOf(this.activeSession, false),
+        active: false,
+        status: timedOutStatus,
+        loginUrl: void 0,
+        localLoginUrl: void 0,
+        publicLoginUrl: void 0
+      };
     }
     return {
       ...this.lastSnapshot,
@@ -24424,6 +24435,564 @@ var Pan115QrAuthManager = class {
     await this.closeServerResources(session);
   }
 };
+
+// src/search/series.ts
+var MAX_SEASON_NUMBER = 30;
+var MAX_EPISODE_NUMBER = 500;
+var MAX_PACK_LINKS = 20;
+var CHINESE_DIGIT_MAP = {
+  \u96F6: 0,
+  \u4E00: 1,
+  \u4E8C: 2,
+  \u4E24: 2,
+  \u4E09: 3,
+  \u56DB: 4,
+  \u4E94: 5,
+  \u516D: 6,
+  \u4E03: 7,
+  \u516B: 8,
+  \u4E5D: 9
+};
+function parseChineseNumber(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  if (/^\d+$/.test(trimmed)) {
+    const val = Number(trimmed);
+    return Number.isInteger(val) && val > 0 ? val : void 0;
+  }
+  if (trimmed === "\u5341") return 10;
+  if (trimmed.includes("\u5341")) {
+    const [tensPart, onesPart] = trimmed.split("\u5341");
+    const tens = tensPart ? CHINESE_DIGIT_MAP[tensPart] : 1;
+    const ones = onesPart ? CHINESE_DIGIT_MAP[onesPart] : 0;
+    if (tens === void 0 || ones === void 0) return void 0;
+    const total = tens * 10 + ones;
+    return total > 0 ? total : void 0;
+  }
+  if (trimmed.length === 1 && CHINESE_DIGIT_MAP[trimmed] !== void 0) {
+    const val = CHINESE_DIGIT_MAP[trimmed];
+    return val > 0 ? val : void 0;
+  }
+  return void 0;
+}
+function sanitizeFolderSegment(raw, fallback = "Series") {
+  const withoutControls = Array.from(raw, (ch) => ch.charCodeAt(0) < 32 ? " " : ch).join("");
+  const cleaned = withoutControls.replace(/[/\\:*?"<>|]/g, " ").replace(/\.\.+/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").trim().slice(0, 80).trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  return cleaned;
+}
+function addRange(set, start, end, cap) {
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return;
+  if (start <= 0 || end <= 0 || start > end || start > cap || end > cap) return;
+  if (end - start > MAX_EPISODE_NUMBER) return;
+  for (let n = start; n <= end; n += 1) {
+    set.add(n);
+  }
+}
+function formatEpisodeRanges(episodes) {
+  if (episodes.length === 0) return "";
+  const sorted = Array.from(new Set(episodes)).sort((a, b) => a - b);
+  const ranges = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  const pad = (n) => n < 100 ? String(n).padStart(2, "0") : String(n);
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+      continue;
+    }
+    ranges.push(start === prev ? `E${pad(start)}` : `E${pad(start)}-E${pad(prev)}`);
+    start = cur;
+    prev = cur;
+  }
+  ranges.push(start === prev ? `E${pad(start)}` : `E${pad(start)}-E${pad(prev)}`);
+  return ranges.join(", ");
+}
+var VIDEO_EXT_RE = /\.(?:mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso)$/i;
+function extractSeasonsAndEpisodesFromText(text) {
+  const seasons = /* @__PURE__ */ new Set();
+  const episodes = /* @__PURE__ */ new Set();
+  let isMultiSeasonPhrase = false;
+  let isFullSeasonPhrase = false;
+  let expectedTotalEpisodes;
+  const masked = text.replace(/\b(?:2160|1080|720|480)[pi]\b/gi, " ").replace(/\b[xh]\.?26[45]\b/gi, " ").replace(/\b\d{1,2}bit\b/gi, " ").replace(/\bhdr\d*\+?\b/gi, " ").replace(/\bddp?\s*\d(?:\.\d)?\b/gi, " ").replace(/\b(?:19[5-9]\d|20[0-3]\d)\b/g, " ");
+  for (const m of masked.matchAll(/\bS0?(\d{1,2})\s*[-~至到]\s*S0?(\d{1,2})\b/gi)) {
+    const s1 = Number(m[1]);
+    const s2 = Number(m[2]);
+    if (s1 >= 1 && s2 >= s1 && s2 <= MAX_SEASON_NUMBER) {
+      addRange(seasons, s1, s2, MAX_SEASON_NUMBER);
+      if (s2 > s1) isMultiSeasonPhrase = true;
+    }
+  }
+  for (const m of masked.matchAll(
+    /第([一二三四五六七八九十两\d]{1,3})\s*[-~至到]\s*第?([一二三四五六七八九十两\d]{1,3})季/g
+  )) {
+    const s1 = parseChineseNumber(m[1]);
+    const s2 = parseChineseNumber(m[2]);
+    if (s1 && s2 && s2 >= s1 && s2 <= MAX_SEASON_NUMBER) {
+      addRange(seasons, s1, s2, MAX_SEASON_NUMBER);
+      if (s2 > s1) isMultiSeasonPhrase = true;
+    }
+  }
+  for (const m of masked.matchAll(/全\s*([一二三四五六七八九十两\d]{1,2})\s*季/g)) {
+    const n = parseChineseNumber(m[1]);
+    if (n && n >= 2 && n <= MAX_SEASON_NUMBER) {
+      addRange(seasons, 1, n, MAX_SEASON_NUMBER);
+      isMultiSeasonPhrase = true;
+      isFullSeasonPhrase = true;
+    } else if (n === 1) {
+      seasons.add(1);
+      isFullSeasonPhrase = true;
+    }
+  }
+  for (const m of masked.matchAll(/\bS(\d{1,2})(?=E[Pp]?\d{1,3}\b|\b|[^a-zA-Z0-9])/gi)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/\bSeason\s*0?(\d{1,2})\b/gi)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/第([一二三四五六七八九十两\d]{1,3})季/g)) {
+    const s = parseChineseNumber(m[1]);
+    if (s && s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  if (/全季/.test(masked)) {
+    isFullSeasonPhrase = true;
+    if (seasons.size !== 1) {
+      isMultiSeasonPhrase = true;
+    }
+  }
+  for (const m of masked.matchAll(/(?:更新至|更至)\s*第?\s*(\d{1,3})\s*[集话話]/g)) {
+    const upto = Number(m[1]);
+    if (upto >= 1 && upto <= MAX_EPISODE_NUMBER) {
+      addRange(episodes, 1, upto, MAX_EPISODE_NUMBER);
+    }
+  }
+  const totalMatch = masked.match(/全\s*(\d{1,3})\s*[集话話期]/);
+  if (totalMatch?.[1]) {
+    const total = Number(totalMatch[1]);
+    if (total >= 2 && total <= MAX_EPISODE_NUMBER) {
+      expectedTotalEpisodes = total;
+      isFullSeasonPhrase = true;
+    }
+  }
+  if (/\bcomplete\b/i.test(masked) || /全集|整季|完结|合集/.test(masked)) {
+    isFullSeasonPhrase = true;
+  }
+  for (const m of masked.matchAll(
+    /\b(?:S\d{1,2})?E[Pp]?(\d{1,3})\s*[-~至到]\s*(?:S\d{1,2})?(?:E[Pp]?)?(\d{1,3})\b/gi
+  )) {
+    addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
+  }
+  for (const m of masked.matchAll(/第\s*(\d{1,3})\s*[-~至到]\s*第?\s*(\d{1,3})\s*[集话話]/g)) {
+    addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
+  }
+  for (const m of masked.matchAll(/(?:^|[\s【[［（(._-])(\d{1,3})\s*[-~至到]\s*(\d{1,3})\s*[集话話]/g)) {
+    addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
+  }
+  for (const m of masked.matchAll(
+    /\b(?:S\d{1,2})?E[Pp]?(\d{1,3})(?![pk]|bit|fps|[a-zA-Z0-9])/gi
+  )) {
+    const ep = Number(m[1]);
+    if (ep >= 1 && ep <= MAX_EPISODE_NUMBER) episodes.add(ep);
+  }
+  for (const m of masked.matchAll(/第\s*(\d{1,3})\s*[集话話]/g)) {
+    const ep = Number(m[1]);
+    if (ep >= 1 && ep <= MAX_EPISODE_NUMBER) episodes.add(ep);
+  }
+  return {
+    seasons,
+    episodes,
+    isMultiSeasonPhrase,
+    isFullSeasonPhrase,
+    expectedTotalEpisodes
+  };
+}
+function parseSeriesInfo(title, fileNames, fileListTruncated = false) {
+  const fromTitle = extractSeasonsAndEpisodesFromText(title);
+  const seasons = new Set(fromTitle.seasons);
+  const episodes = new Set(fromTitle.episodes);
+  let isMultiSeason = fromTitle.isMultiSeasonPhrase || seasons.size > 1;
+  let isFullSeason = fromTitle.isFullSeasonPhrase;
+  let expectedTotalEpisodes = fromTitle.expectedTotalEpisodes;
+  if (fileNames && fileNames.length > 0) {
+    const fileSeasons = /* @__PURE__ */ new Set();
+    const fileEpisodes = /* @__PURE__ */ new Set();
+    for (const file of fileNames) {
+      const trimmed = file.trim();
+      if (!trimmed) continue;
+      if (!VIDEO_EXT_RE.test(trimmed) && !/\bS\d{1,2}E[Pp]?\d{1,3}\b|第\d{1,3}[集话話]/i.test(trimmed)) {
+        continue;
+      }
+      const parsed = extractSeasonsAndEpisodesFromText(trimmed);
+      for (const s of parsed.seasons) fileSeasons.add(s);
+      for (const e of parsed.episodes) fileEpisodes.add(e);
+    }
+    for (const s of fileSeasons) seasons.add(s);
+    if (fileSeasons.size > 1) isMultiSeason = true;
+    if (fileEpisodes.size > 0 && fileSeasons.size <= 1) {
+      for (const e of fileEpisodes) episodes.add(e);
+      if (!fileListTruncated && fileEpisodes.size >= 4 && !expectedTotalEpisodes && isFullSeason) {
+        expectedTotalEpisodes = fileEpisodes.size;
+      }
+    }
+  }
+  const sortedSeasons = Array.from(seasons).sort((a, b) => a - b);
+  const sortedEpisodes = Array.from(episodes).sort((a, b) => a - b);
+  const hasStrictFullSeasonMarker = Boolean(fromTitle.expectedTotalEpisodes) || /\bcomplete\b|全集|整季/i.test(title);
+  if (sortedEpisodes.length > 0 && !hasStrictFullSeasonMarker) {
+    isFullSeason = false;
+  } else if (fromTitle.expectedTotalEpisodes && !fileListTruncated && fromTitle.episodes.size > 0 && fromTitle.episodes.size < fromTitle.expectedTotalEpisodes) {
+    isFullSeason = false;
+  }
+  const hasSeriesSignals = sortedSeasons.length > 0 || sortedEpisodes.length > 0 || isMultiSeason || isFullSeason;
+  let episodeRangesLabel = "\u672A\u77E5\u96C6\u6570";
+  if (isFullSeason && expectedTotalEpisodes) {
+    episodeRangesLabel = `\u5168${expectedTotalEpisodes}\u96C6`;
+  } else if (sortedEpisodes.length > 0) {
+    episodeRangesLabel = formatEpisodeRanges(sortedEpisodes);
+  } else if (isMultiSeason) {
+    episodeRangesLabel = "\u591A\u5B63\u5408\u96C6";
+  } else if (isFullSeason) {
+    episodeRangesLabel = "\u6574\u5B63\u5408\u96C6";
+  }
+  return {
+    seasons: sortedSeasons,
+    isMultiSeason,
+    isFullSeason,
+    expectedTotalEpisodes,
+    episodes: sortedEpisodes,
+    episodeRangesLabel,
+    hasSeriesSignals
+  };
+}
+function isTransferableTo115(c) {
+  return (c.sourceType === "pan115" || c.recommendedChannel === "115") && c.riskLevel !== "high";
+}
+function preferCompleteCandidate(a, b) {
+  const aIsShare = a.candidate.sourceType === "pan115" ? 1 : 0;
+  const bIsShare = b.candidate.sourceType === "pan115" ? 1 : 0;
+  if (aIsShare !== bIsShare) {
+    if (aIsShare && b.candidate.rankScore - a.candidate.rankScore <= 18) return -1;
+    if (bIsShare && a.candidate.rankScore - b.candidate.rankScore <= 18) return 1;
+  }
+  const aEpCount = a.info.expectedTotalEpisodes ?? a.info.episodes.length;
+  const bEpCount = b.info.expectedTotalEpisodes ?? b.info.episodes.length;
+  if (aEpCount !== bEpCount) return bEpCount - aEpCount;
+  return b.candidate.rankScore - a.candidate.rankScore;
+}
+function findMissingEpisodes(covered, upperBound) {
+  const missing = [];
+  for (let ep = 1; ep <= upperBound; ep += 1) {
+    if (!covered.has(ep)) missing.push(ep);
+  }
+  return missing;
+}
+function padSeason(seasonNumber) {
+  return String(seasonNumber).padStart(2, "0");
+}
+function isEpisodeInTargetRange(ep, episodeFrom, episodeTo) {
+  if (episodeFrom !== void 0 && ep < episodeFrom) return false;
+  if (episodeTo !== void 0 && ep > episodeTo) return false;
+  return true;
+}
+function buildDisplayFolderPath(relPath, defaultRootLabel) {
+  const cleanRel = `/${relPath.trim().replace(/^\/+|\/+$/g, "")}`;
+  if (!defaultRootLabel) return cleanRel;
+  const strippedRoot = defaultRootLabel.trim().replace(/^\/+|\/+$/g, "");
+  if (!strippedRoot || /^cid:\d+$/i.test(strippedRoot)) {
+    return cleanRel;
+  }
+  const cleanRoot = `/${strippedRoot}`;
+  if (cleanRel === cleanRoot || cleanRel.startsWith(`${cleanRoot}/`)) {
+    return cleanRel;
+  }
+  return `${cleanRoot}${cleanRel}`;
+}
+function buildSeasonPacks(params) {
+  const {
+    seriesTitle,
+    mediaType,
+    requestedSeason,
+    episodeFrom,
+    episodeTo,
+    rememberedFolders,
+    defaultRootLabel,
+    candidates,
+    episodeCountHint
+  } = params;
+  if (candidates.length === 0) return [];
+  const hasEpisodeFilter = episodeFrom !== void 0 || episodeTo !== void 0;
+  const minEpBound = episodeFrom ?? 1;
+  const parsedAll = candidates.map((candidate) => ({
+    candidate,
+    info: parseSeriesInfo(
+      candidate.title,
+      candidate.fileNames,
+      Boolean(
+        candidate.fileListTruncated || typeof candidate.fileCount === "number" && candidate.fileNames && candidate.fileCount > candidate.fileNames.length
+      )
+    )
+  }));
+  const isSeriesQuery = mediaType === "tv" || mediaType === "anime" || requestedSeason !== void 0 || parsedAll.some((entry) => entry.info.hasSeriesSignals);
+  if (!isSeriesQuery) return [];
+  const transferable = parsedAll.filter((entry) => isTransferableTo115(entry.candidate));
+  if (transferable.length === 0) return [];
+  const safeTitle = sanitizeFolderSegment(seriesTitle, "Series");
+  const multiSeasonEntries = [];
+  const seasonBuckets = /* @__PURE__ */ new Map();
+  for (const entry of transferable) {
+    if (entry.info.isMultiSeason) {
+      multiSeasonEntries.push(entry);
+      continue;
+    }
+    let seasonNum;
+    if (entry.info.seasons.length === 1) {
+      seasonNum = entry.info.seasons[0];
+    } else if (entry.info.episodes.length > 0 || entry.info.isFullSeason || mediaType === "tv" || mediaType === "anime") {
+      seasonNum = requestedSeason ?? 1;
+    }
+    if (seasonNum === void 0) continue;
+    const list = seasonBuckets.get(seasonNum) ?? [];
+    list.push(entry);
+    seasonBuckets.set(seasonNum, list);
+  }
+  const packs = [];
+  const seasonNumbers = Array.from(seasonBuckets.keys()).sort((a, b) => {
+    if (requestedSeason !== void 0) {
+      if (a === requestedSeason && b !== requestedSeason) return -1;
+      if (b === requestedSeason && a !== requestedSeason) return 1;
+    }
+    return a - b;
+  });
+  for (const seasonNumber of seasonNumbers) {
+    const entries = seasonBuckets.get(seasonNumber) ?? [];
+    if (entries.length === 0) continue;
+    const remembered = rememberedFolders?.get(seasonNumber);
+    const baseRelPath = `/${safeTitle}/Season ${padSeason(seasonNumber)}`;
+    const folderPath = remembered?.relativeFolderPath || baseRelPath;
+    const displayFolderPath = remembered ? remembered.folderPath : buildDisplayFolderPath(baseRelPath, defaultRootLabel);
+    const packId = `season-${padSeason(seasonNumber)}`;
+    const reuseNote = remembered ? `\u5C06\u7EED\u4F20\u81F3\u5DF2\u6709 115 \u76EE\u5F55 ${remembered.folderPath}${remembered.transferredEpisodes.length > 0 ? `\uFF08\u4E0A\u6B21\u5DF2\u5B58\u81F3 E${String(Math.max(...remembered.transferredEpisodes)).padStart(2, "0")}\uFF09` : ""}\uFF0C\u4E0D\u4F1A\u91CD\u590D\u65B0\u5EFA` : void 0;
+    const rangeLabelText = episodeFrom !== void 0 && episodeTo !== void 0 ? `E${String(episodeFrom).padStart(2, "0")}-E${String(episodeTo).padStart(2, "0")}` : episodeFrom !== void 0 ? `E${String(episodeFrom).padStart(2, "0")} \u8D77` : episodeTo !== void 0 ? `\u81F3 E${String(episodeTo).padStart(2, "0")}` : "";
+    const completeCandidates = entries.filter((e) => {
+      if (!e.info.isFullSeason) return false;
+      if (episodeFrom !== void 0) {
+        if (e.info.expectedTotalEpisodes !== void 0 && e.info.expectedTotalEpisodes < episodeFrom) {
+          return false;
+        }
+        if (e.info.expectedTotalEpisodes === void 0 && !e.candidate.fileListTruncated && e.info.episodes.length > 0 && Math.max(...e.info.episodes) < episodeFrom) {
+          return false;
+        }
+      }
+      return true;
+    }).sort(preferCompleteCandidate);
+    if (completeCandidates.length > 0) {
+      const best = completeCandidates[0];
+      const epTotal = best.info.expectedTotalEpisodes ?? (best.info.episodes.length > 0 ? best.info.episodes.length : void 0);
+      const baseCoverage = epTotal ? `\u5168${epTotal}\u96C6 (\u6574\u5B63\u5355\u94FE)` : best.info.episodeRangesLabel !== "\u672A\u77E5\u96C6\u6570" ? `${best.info.episodeRangesLabel} (\u6574\u5B63\u5355\u94FE)` : "\u6574\u5B63\u5408\u96C6 (\u5355\u94FE)";
+      const coverageLabel = hasEpisodeFilter ? `\u589E\u91CF\u7B5B\u9009\uFF1A${rangeLabelText}${episodeFrom !== void 0 && episodeFrom > 1 ? `\uFF08\u8F6C\u5B58\u65F6\u81EA\u52A8\u8DF3\u8FC7 E01-${String(episodeFrom - 1).padStart(2, "0")}\uFF09` : ""}` : baseCoverage;
+      const isShare = best.candidate.sourceType === "pan115";
+      const notes2 = [];
+      if (reuseNote) notes2.push(reuseNote);
+      if (entries.length > 1) {
+        notes2.push(`\u5DF2\u4ECE ${entries.length} \u6761\u5019\u9009\u4E2D\u4F18\u9009\u6574\u5B63\u5355\u94FE #${best.candidate.index}`);
+      }
+      if (hasEpisodeFilter) {
+        notes2.push("\u8F6C\u5B58 115 \u5206\u4EAB\u65F6\u5C06\u6309\u6587\u4EF6\u96C6\u6570\u7CBE\u51C6\u7B5B\u9009\uFF0C\u82E5\u5206\u4EAB\u672A\u6309\u5355\u96C6\u547D\u540D\u5219\u5B89\u5168\u5168\u91CF\u8F6C\u5B58");
+      }
+      packs.push({
+        packId,
+        seasonNumber,
+        seasonLabel: `\u7B2C ${seasonNumber} \u5B63`,
+        packMode: "complete_pack",
+        recommendedFolderPath: folderPath,
+        displayFolderPath,
+        existingTargetCid: remembered?.targetCid,
+        reusingExistingFolder: Boolean(remembered),
+        episodeFrom,
+        episodeTo,
+        coverageLabel,
+        coveredEpisodeCount: epTotal,
+        missingEpisodes: [],
+        candidateIndices: [best.candidate.index],
+        candidateIds: [best.candidate.id],
+        shareLinkCount: isShare ? 1 : 0,
+        offlineLinkCount: isShare ? 0 : 1,
+        notes: notes2
+      });
+      continue;
+    }
+    const withEpisodes = entries.filter(
+      (e) => hasEpisodeFilter ? e.info.episodes.some((ep) => isEpisodeInTargetRange(ep, episodeFrom, episodeTo)) : e.info.episodes.length > 0
+    );
+    if (withEpisodes.length === 0) {
+      if (hasEpisodeFilter && entries.some(
+        (e) => e.info.episodes.length > 0 || episodeFrom !== void 0 && e.info.expectedTotalEpisodes !== void 0 && e.info.expectedTotalEpisodes < episodeFrom
+      )) {
+        continue;
+      }
+      const best = [...entries].sort(preferCompleteCandidate)[0];
+      const isShare = best.candidate.sourceType === "pan115";
+      const notes2 = [
+        ...reuseNote ? [reuseNote] : [],
+        "\u5019\u9009\u672A\u6807\u6CE8\u5177\u4F53\u96C6\u6570\uFF0C\u5DF2\u9009\u8BC4\u5206\u6700\u9AD8\u9879\uFF0C\u8F6C\u5B58\u524D\u8BF7\u6838\u5BF9\u6807\u9898\u4E0E\u6587\u4EF6\u5217\u8868"
+      ];
+      packs.push({
+        packId,
+        seasonNumber,
+        seasonLabel: `\u7B2C ${seasonNumber} \u5B63`,
+        packMode: "partial_single",
+        recommendedFolderPath: folderPath,
+        displayFolderPath,
+        existingTargetCid: remembered?.targetCid,
+        reusingExistingFolder: Boolean(remembered),
+        episodeFrom,
+        episodeTo,
+        coverageLabel: hasEpisodeFilter ? `\u672A\u6807\u6CE8\u96C6\u6570\uFF08\u76EE\u6807 ${rangeLabelText}\uFF09` : "\u672A\u6807\u6CE8\u96C6\u6570",
+        missingEpisodes: [],
+        candidateIndices: [best.candidate.index],
+        candidateIds: [best.candidate.id],
+        shareLinkCount: isShare ? 1 : 0,
+        offlineLinkCount: isShare ? 0 : 1,
+        notes: notes2
+      });
+      continue;
+    }
+    const covered = /* @__PURE__ */ new Set();
+    const remaining = [...withEpisodes];
+    const chosen = [];
+    while (remaining.length > 0 && chosen.length < MAX_PACK_LINKS) {
+      let bestIdx = -1;
+      let bestTuple = null;
+      for (let i = 0; i < remaining.length; i += 1) {
+        const entry = remaining[i];
+        let newCount = 0;
+        let overlapCount = 0;
+        for (const ep of entry.info.episodes) {
+          if (hasEpisodeFilter && !isEpisodeInTargetRange(ep, episodeFrom, episodeTo)) continue;
+          if (covered.has(ep)) overlapCount += 1;
+          else newCount += 1;
+        }
+        if (newCount === 0) continue;
+        const isShare = entry.candidate.sourceType === "pan115" ? 1 : 0;
+        const candidateTuple = [
+          newCount,
+          isShare,
+          -overlapCount,
+          entry.candidate.rankScore
+        ];
+        if (!bestTuple) {
+          bestIdx = i;
+          bestTuple = candidateTuple;
+        } else {
+          for (let k = 0; k < 4; k += 1) {
+            if (candidateTuple[k] !== bestTuple[k]) {
+              if (candidateTuple[k] > bestTuple[k]) {
+                bestIdx = i;
+                bestTuple = candidateTuple;
+              }
+              break;
+            }
+          }
+        }
+      }
+      if (bestIdx === -1) break;
+      const [picked] = remaining.splice(bestIdx, 1);
+      chosen.push(picked);
+      for (const ep of picked.info.episodes) {
+        if (!hasEpisodeFilter || isEpisodeInTargetRange(ep, episodeFrom, episodeTo)) {
+          covered.add(ep);
+        }
+      }
+    }
+    if (chosen.length === 0) continue;
+    chosen.sort((a, b) => {
+      const aTargets = a.info.episodes.filter(
+        (ep) => hasEpisodeFilter ? isEpisodeInTargetRange(ep, episodeFrom, episodeTo) : true
+      );
+      const bTargets = b.info.episodes.filter(
+        (ep) => hasEpisodeFilter ? isEpisodeInTargetRange(ep, episodeFrom, episodeTo) : true
+      );
+      const aMin = Math.min(...aTargets.length > 0 ? aTargets : a.info.episodes);
+      const bMin = Math.min(...bTargets.length > 0 ? bTargets : b.info.episodes);
+      if (aMin !== bMin) return aMin - bMin;
+      return a.candidate.index - b.candidate.index;
+    });
+    const sortedCovered = Array.from(covered).sort((a, b) => a - b);
+    const maxEp = sortedCovered[sortedCovered.length - 1] ?? 0;
+    const expectedUpper = episodeTo !== void 0 ? episodeTo : episodeCountHint && episodeCountHint >= maxEp && seasonNumber === (requestedSeason ?? 1) && episodeCountHint <= MAX_EPISODE_NUMBER ? episodeCountHint : maxEp;
+    const missingEpisodes = findMissingEpisodes(covered, expectedUpper).filter(
+      (ep) => ep >= minEpBound && (episodeTo === void 0 || ep <= episodeTo)
+    );
+    const rangesText = formatEpisodeRanges(sortedCovered);
+    const shareLinkCount = chosen.filter((e) => e.candidate.sourceType === "pan115").length;
+    const offlineLinkCount = chosen.length - shareLinkCount;
+    const notes = [];
+    if (reuseNote) notes.push(reuseNote);
+    if (chosen.length > 1) {
+      notes.push(`\u5DF2\u81EA\u52A8\u4ECE ${withEpisodes.length} \u6761\u96F6\u6563\u94FE\u63A5\u4E2D\u53BB\u91CD\u62FC\u88C5 ${chosen.length} \u6761\uFF0C\u7EDF\u4E00\u5B58\u5165\u540C\u4E00\u76EE\u5F55`);
+    }
+    if (missingEpisodes.length > 0) {
+      const preview = missingEpisodes.slice(0, 6).map((ep) => `E${String(ep).padStart(2, "0")}`).join(", ");
+      const suffix = missingEpisodes.length > 6 ? ` \u7B49\u5171 ${missingEpisodes.length} \u96C6` : "";
+      notes.push(`\u53EF\u80FD\u7F3A\u96C6\uFF1A${preview}${suffix}`);
+    }
+    packs.push({
+      packId,
+      seasonNumber,
+      seasonLabel: `\u7B2C ${seasonNumber} \u5B63`,
+      packMode: chosen.length > 1 ? "assembled_scattered" : "partial_single",
+      recommendedFolderPath: folderPath,
+      displayFolderPath,
+      existingTargetCid: remembered?.targetCid,
+      reusingExistingFolder: Boolean(remembered),
+      episodeFrom,
+      episodeTo,
+      coverageLabel: missingEpisodes.length === 0 ? `${rangesText} (\u5171 ${sortedCovered.length} \u96C6)` : `${rangesText} (\u5DF2\u8986\u76D6 ${sortedCovered.length} \u96C6)`,
+      coveredEpisodeCount: sortedCovered.length,
+      missingEpisodes,
+      candidateIndices: chosen.map((e) => e.candidate.index),
+      candidateIds: chosen.map((e) => e.candidate.id),
+      shareLinkCount,
+      offlineLinkCount,
+      notes
+    });
+  }
+  if (multiSeasonEntries.length > 0) {
+    const best = [...multiSeasonEntries].sort(preferCompleteCandidate)[0];
+    const isShare = best.candidate.sourceType === "pan115";
+    const rememberedMulti = rememberedFolders?.get(0);
+    const multiRelPath = rememberedMulti?.relativeFolderPath || `/${safeTitle}`;
+    const multiDisplayPath = rememberedMulti ? rememberedMulti.folderPath : buildDisplayFolderPath(`/${safeTitle}`, defaultRootLabel);
+    const sLabel = best.info.seasons.length > 1 ? `S${padSeason(best.info.seasons[0])}-S${padSeason(best.info.seasons[best.info.seasons.length - 1])}` : "\u5168\u5B63";
+    packs.push({
+      packId: "multi-season-1",
+      seasonNumber: 0,
+      seasonLabel: `\u591A\u5B63\u5408\u96C6 (${sLabel})`,
+      packMode: "multi_season_bundle",
+      recommendedFolderPath: multiRelPath,
+      displayFolderPath: multiDisplayPath,
+      existingTargetCid: rememberedMulti?.targetCid,
+      reusingExistingFolder: Boolean(rememberedMulti),
+      coverageLabel: `\u591A\u5B63\u5408\u96C6 (${sLabel})`,
+      missingEpisodes: [],
+      candidateIndices: [best.candidate.index],
+      candidateIds: [best.candidate.id],
+      shareLinkCount: isShare ? 1 : 0,
+      offlineLinkCount: isShare ? 0 : 1,
+      notes: [
+        ...rememberedMulti ? [`\u5C06\u7EED\u4F20\u81F3\u5DF2\u6709 115 \u76EE\u5F55 ${rememberedMulti.folderPath}\uFF0C\u4E0D\u4F1A\u91CD\u590D\u65B0\u5EFA`] : [],
+        "\u591A\u5B63\u6253\u5305\u8D44\u6E90\u5C06\u5355\u72EC\u5B58\u653E\u5728\u5267\u96C6\u6839\u76EE\u5F55\uFF0C\u4E0D\u6DF7\u5165\u5355\u5B63\u5206\u96C6\u7EDF\u8BA1"
+      ]
+    });
+  }
+  return packs;
+}
 
 // src/utils/http.ts
 import http from "node:http";
@@ -24748,6 +25317,14 @@ var SHARE_SNAP_PAGE_LIMIT = 100;
 var SHARE_SNAP_MAX_PAGES = 5;
 var DEAD_SHARE_ERRNOS = /* @__PURE__ */ new Set(["4100010", "4100011", "4100012", "4100018", "4100026"]);
 var MISSING_CODE_ERRNO = "4100008";
+function sanitize115FolderName(raw) {
+  const withoutControls = Array.from(raw, (ch) => ch.charCodeAt(0) < 32 ? " " : ch).join("");
+  const cleaned = withoutControls.replace(/[/\\:*?"<>|]/g, " ").replace(/\.\.+/g, " ").replace(/\s+/g, " ").trim().replace(/^\.+|\.+$/g, "").trim().slice(0, 100).trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "";
+  }
+  return cleaned;
+}
 function isPositiveState(state) {
   return state === true || state === 1;
 }
@@ -25289,7 +25866,8 @@ var Pan115OfflineAdapter = class {
         shareTitle,
         totalSizeBytes,
         fileCount: typeof payload.data?.count === "number" ? payload.data.count : list.length,
-        fileNames
+        fileNames,
+        fileListTruncated: isTruncated
       };
     } catch {
       return { checked: false, alive: true };
@@ -25313,6 +25891,76 @@ var Pan115OfflineAdapter = class {
       }
     }
     return out;
+  }
+  async fetchShareSnapAllPages(shareCode, receiveCode, snapCid, cookie) {
+    const collectedItems = [];
+    let shareTitle;
+    let reportedTotalCount = 0;
+    for (let pageIndex = 0; pageIndex < SHARE_SNAP_MAX_PAGES; pageIndex += 1) {
+      const offset = pageIndex * SHARE_SNAP_PAGE_LIMIT;
+      const snapUrl = new URL(`${this.webApiBaseUrl}/share/snap`);
+      snapUrl.searchParams.set("share_code", shareCode);
+      snapUrl.searchParams.set("receive_code", receiveCode);
+      snapUrl.searchParams.set("offset", String(offset));
+      snapUrl.searchParams.set("limit", String(SHARE_SNAP_PAGE_LIMIT));
+      snapUrl.searchParams.set("cid", snapCid);
+      assertSafeOutboundUrl(snapUrl.toString(), {
+        allowedHostSuffixes: ["webapi.115.com", "115.com"]
+      });
+      const snapRes = await this.fetchImpl(snapUrl.toString(), {
+        method: "GET",
+        headers: {
+          Cookie: cookie,
+          "User-Agent": DEFAULT_WEB_USER_AGENT,
+          Referer: "https://115.com/",
+          Accept: "application/json"
+        }
+      });
+      const snapParsed = await parseJsonBody(snapRes);
+      if (!snapParsed.ok || !snapParsed.data) {
+        const expired = looksLikeCookieAuthExpired(
+          String(snapRes.status),
+          snapParsed.rawPreview,
+          snapRes.status
+        );
+        return {
+          ok: false,
+          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+          message: `\u8BFB\u53D6 115 \u5206\u4EAB\u5217\u8868\u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08HTTP ${snapRes.status}\uFF09\uFF0C\u767B\u5F55\u4F1A\u8BDD\u53EF\u80FD\u5DF2\u5931\u6548\u3002`,
+          reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+        };
+      }
+      const snapPayload = snapParsed.data;
+      const snapCode = String(snapPayload.errno ?? (snapRes.ok ? "" : snapRes.status));
+      const snapMsg = snapPayload.error ?? `HTTP ${snapRes.status}`;
+      if (looksLikeCookieAuthExpired(snapCode, snapMsg, snapRes.status)) {
+        return {
+          ok: false,
+          errorCode: "COOKIE_EXPIRED",
+          message: `115 \u626B\u7801\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF08code=${snapCode}\uFF09\uFF1A${snapMsg}`,
+          reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+        };
+      }
+      if (!snapRes.ok || !isPositiveState(snapPayload.state)) {
+        return {
+          ok: false,
+          errorCode: snapCode || "SHARE_SNAP_FAILED",
+          message: `\u8BFB\u53D6 115 \u5206\u4EAB\u5185\u5BB9\u5931\u8D25\uFF08code=${snapCode || "unknown"}\uFF09\uFF1A${snapMsg}\uFF08\u8BF7\u786E\u8BA4\u94FE\u63A5\u672A\u5931\u6548\u4E14\u8BBF\u95EE\u7801\u6B63\u786E\uFF09\u3002`
+        };
+      }
+      if (!shareTitle && snapPayload.data?.shareinfo?.share_title?.trim()) {
+        shareTitle = snapPayload.data.shareinfo.share_title.trim();
+      }
+      if (typeof snapPayload.data?.count === "number") {
+        reportedTotalCount = snapPayload.data.count;
+      }
+      const pageItems = snapPayload.data?.list ?? [];
+      collectedItems.push(...pageItems);
+      if (pageItems.length < SHARE_SNAP_PAGE_LIMIT || reportedTotalCount > 0 && collectedItems.length >= reportedTotalCount) {
+        break;
+      }
+    }
+    return { ok: true, items: collectedItems, shareTitle, reportedTotalCount };
   }
   async saveShareLink(request) {
     const targetCid = (request.targetCid ?? this.defaultCid).trim() || "0";
@@ -25340,93 +25988,106 @@ var Pan115OfflineAdapter = class {
         itemNames: [],
         errorCode: "MISSING_CREDENTIALS",
         message: "\u8F6C\u5B58 115 \u5206\u4EAB\u94FE\u63A5\u9700\u8981\u626B\u7801\u767B\u5F55\u51ED\u8BC1\uFF08PAN115_COOKIE\uFF09\uFF0C\u5F53\u524D\u7CFB\u7EDF\u94A5\u5319\u4E32\u5C1A\u672A\u914D\u7F6E\u3002",
-        reauthGuidance: "\u8BF7\u5148\u8C03\u7528 start_115_qr_login\uFF0C\u5728\u81EA\u52A8\u6253\u5F00\u7684\u672C\u673A\u4E8C\u7EF4\u7801\u7F51\u9875\u4E2D\u7528\u624B\u673A 115 App \u626B\u7801\u786E\u8BA4\u767B\u5F55\u3002"
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u626B\u7801\u767B\u5F55\u540E\u91CD\u8BD5\u3002"
       };
     }
-    const collectedItems = [];
-    let shareTitle;
-    let reportedTotalCount = 0;
-    for (let pageIndex = 0; pageIndex < SHARE_SNAP_MAX_PAGES; pageIndex += 1) {
-      const offset = pageIndex * SHARE_SNAP_PAGE_LIMIT;
-      const snapUrl = new URL(`${this.webApiBaseUrl}/share/snap`);
-      snapUrl.searchParams.set("share_code", parsed.shareCode);
-      snapUrl.searchParams.set("receive_code", parsed.receiveCode);
-      snapUrl.searchParams.set("offset", String(offset));
-      snapUrl.searchParams.set("limit", String(SHARE_SNAP_PAGE_LIMIT));
-      snapUrl.searchParams.set("cid", "0");
-      assertSafeOutboundUrl(snapUrl.toString(), {
-        allowedHostSuffixes: ["webapi.115.com", "115.com"]
-      });
-      const snapRes = await this.fetchImpl(snapUrl.toString(), {
-        method: "GET",
-        headers: {
-          Cookie: cookie,
-          "User-Agent": DEFAULT_WEB_USER_AGENT,
-          Referer: "https://115.com/",
-          Accept: "application/json"
-        }
-      });
-      const snapParsed = await parseJsonBody(snapRes);
-      if (!snapParsed.ok || !snapParsed.data) {
-        const expired = looksLikeCookieAuthExpired(
-          String(snapRes.status),
-          snapParsed.rawPreview,
-          snapRes.status
+    const rootSnap = await this.fetchShareSnapAllPages(
+      parsed.shareCode,
+      parsed.receiveCode,
+      "0",
+      cookie
+    );
+    if (!rootSnap.ok) {
+      return {
+        ok: false,
+        channel: "115",
+        shareCode: parsed.shareCode,
+        targetCid,
+        receivedCount: 0,
+        itemNames: [],
+        errorCode: rootSnap.errorCode,
+        message: rootSnap.message,
+        reauthGuidance: rootSnap.reauthGuidance
+      };
+    }
+    let itemsToReceive = rootSnap.items;
+    let shareTitle = rootSnap.shareTitle;
+    let reportedTotalCount = rootSnap.reportedTotalCount;
+    let filteredByEpisodeRange = false;
+    let skippedCount = 0;
+    let episodeFilterNote = "";
+    const hasEpFilter = request.episodeFrom !== void 0 || request.episodeTo !== void 0;
+    if (hasEpFilter && rootSnap.items.length > 0) {
+      let candidateItems = rootSnap.items;
+      const singleRoot = rootSnap.items.length === 1 ? rootSnap.items[0] : void 0;
+      const singleIsFolder = singleRoot && (!singleRoot.fid || String(singleRoot.fid) === "0") && Boolean(singleRoot.cid && String(singleRoot.cid) !== "0");
+      if (singleIsFolder && singleRoot?.cid) {
+        const innerSnap = await this.fetchShareSnapAllPages(
+          parsed.shareCode,
+          parsed.receiveCode,
+          String(singleRoot.cid).trim(),
+          cookie
         );
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
-          message: `\u8BFB\u53D6 115 \u5206\u4EAB\u5217\u8868\u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08HTTP ${snapRes.status}\uFF09\uFF0C\u767B\u5F55\u4F1A\u8BDD\u53EF\u80FD\u5DF2\u5931\u6548\u3002`,
-          reauthGuidance: "\u8BF7\u8C03\u7528 start_115_qr_login \u91CD\u65B0\u626B\u7801\u767B\u5F55 115\u3002"
-        };
+        if (!innerSnap.ok) {
+          if (innerSnap.errorCode === "COOKIE_EXPIRED" || innerSnap.errorCode === "INVALID_RESPONSE") {
+            return {
+              ok: false,
+              channel: "115",
+              shareCode: parsed.shareCode,
+              targetCid,
+              shareTitle: shareTitle ?? singleRoot.n?.trim(),
+              receivedCount: 0,
+              itemNames: [],
+              errorCode: innerSnap.errorCode,
+              message: innerSnap.message,
+              reauthGuidance: innerSnap.reauthGuidance
+            };
+          }
+        } else if (innerSnap.items.length > 0) {
+          candidateItems = innerSnap.items;
+          if (!shareTitle && singleRoot.n?.trim()) shareTitle = singleRoot.n.trim();
+          reportedTotalCount = innerSnap.reportedTotalCount;
+        }
       }
-      const snapPayload = snapParsed.data;
-      const snapCode = String(snapPayload.errno ?? (snapRes.ok ? "" : snapRes.status));
-      const snapMsg = snapPayload.error ?? `HTTP ${snapRes.status}`;
-      if (looksLikeCookieAuthExpired(snapCode, snapMsg, snapRes.status)) {
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: "COOKIE_EXPIRED",
-          message: `115 \u626B\u7801\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF08code=${snapCode}\uFF09\uFF1A${snapMsg}`,
-          reauthGuidance: "\u8BF7\u8C03\u7528 start_115_qr_login \u91CD\u65B0\u626B\u7801\u767B\u5F55 115\u3002"
-        };
-      }
-      if (!snapRes.ok || !isPositiveState(snapPayload.state)) {
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: snapCode || "SHARE_SNAP_FAILED",
-          message: `\u8BFB\u53D6 115 \u5206\u4EAB\u5185\u5BB9\u5931\u8D25\uFF08code=${snapCode || "unknown"}\uFF09\uFF1A${snapMsg}\uFF08\u8BF7\u786E\u8BA4\u94FE\u63A5\u672A\u5931\u6548\u4E14\u8BBF\u95EE\u7801\u6B63\u786E\uFF09\u3002`
-        };
-      }
-      if (!shareTitle && snapPayload.data?.shareinfo?.share_title?.trim()) {
-        shareTitle = snapPayload.data.shareinfo.share_title.trim();
-      }
-      if (typeof snapPayload.data?.count === "number") {
-        reportedTotalCount = snapPayload.data.count;
-      }
-      const pageItems = snapPayload.data?.list ?? [];
-      collectedItems.push(...pageItems);
-      if (pageItems.length < SHARE_SNAP_PAGE_LIMIT || reportedTotalCount > 0 && collectedItems.length >= reportedTotalCount) {
-        break;
+      const annotated = candidateItems.map((item) => ({
+        item,
+        episodes: parseSeriesInfo(item.n ?? "").episodes
+      }));
+      const epAnnotatedCount = annotated.filter((a) => a.episodes.length > 0).length;
+      if (epAnnotatedCount >= 2 || epAnnotatedCount === 1 && candidateItems.length === 1) {
+        const matched = annotated.filter(
+          (a) => a.episodes.length > 0 && a.episodes.some((ep) => isEpisodeInTargetRange(ep, request.episodeFrom, request.episodeTo))
+        ).map((a) => a.item);
+        if (matched.length === 0) {
+          const itemNamesPreview = candidateItems.map((item) => item.n?.trim() ?? "").filter(Boolean).slice(0, 10);
+          return {
+            ok: false,
+            channel: "115",
+            shareCode: parsed.shareCode,
+            targetCid,
+            shareTitle: shareTitle ?? itemNamesPreview[0],
+            receivedCount: 0,
+            skippedCount: candidateItems.length,
+            filteredByEpisodeRange: true,
+            itemNames: itemNamesPreview,
+            errorCode: "NO_MATCHING_EPISODES",
+            message: "\u8BE5 115 \u5206\u4EAB\u5185\u4EC5\u5305\u542B\u8303\u56F4\u5916\u7684\u65E7\u96C6\u6570\uFF0C\u672A\u53D1\u73B0\u7B26\u5408\u6307\u5B9A\u533A\u95F4\u7684\u65B0\u96C6\u6570\uFF0C\u5DF2\u8DF3\u8FC7\u4EE5\u907F\u514D\u91CD\u590D\u8F6C\u5B58\u3002"
+          };
+        }
+        if (matched.length < candidateItems.length) {
+          itemsToReceive = matched;
+          filteredByEpisodeRange = true;
+          skippedCount = candidateItems.length - matched.length;
+          episodeFilterNote = `\uFF08\u5DF2\u6309\u96C6\u6570\u7B5B\u9009\uFF1A\u4EC5\u8F6C\u5B58 ${matched.length} \u4E2A\u65B0\u6587\u4EF6\uFF0C\u8DF3\u8FC7 ${skippedCount} \u4E2A\u8303\u56F4\u5916\u6587\u4EF6\uFF09`;
+        } else if (singleIsFolder) {
+          itemsToReceive = matched;
+        }
+      } else {
+        episodeFilterNote = "\uFF08\u5206\u4EAB\u5185\u5BB9\u672A\u6309\u5355\u96C6\u547D\u540D\uFF0C\u5DF2\u5B89\u5168\u5168\u91CF\u8F6C\u5B58\uFF09";
       }
     }
-    const fileIds = collectedItems.map(normalize115ItemId).filter((id) => id.length > 0);
-    const itemNames = collectedItems.map((item) => item.n?.trim() ?? "").filter(Boolean).slice(0, 10);
+    const fileIds = itemsToReceive.map(normalize115ItemId).filter((id) => id.length > 0);
+    const itemNames = itemsToReceive.map((item) => item.n?.trim() ?? "").filter(Boolean).slice(0, 10);
     if (!shareTitle) {
       shareTitle = itemNames[0];
     }
@@ -25513,7 +26174,7 @@ var Pan115OfflineAdapter = class {
         message: `115 \u5206\u4EAB\u8F6C\u5B58\u5931\u8D25\uFF08code=${receiveCode || "unknown"}\uFF09\uFF1A${receiveMsg}`
       };
     }
-    const truncatedNotice = reportedTotalCount > fileIds.length ? `\uFF08\u6CE8\u610F\uFF1A\u5206\u4EAB\u6839\u76EE\u5F55\u5171 ${reportedTotalCount} \u9879\uFF0C\u672C\u6B21\u4EC5\u8F6C\u5B58\u524D ${fileIds.length} \u9879\uFF09` : "";
+    const truncatedNotice = reportedTotalCount > (filteredByEpisodeRange ? fileIds.length + skippedCount : fileIds.length) ? `\uFF08\u6CE8\u610F\uFF1A\u5206\u4EAB\u5217\u8868\u5171 ${reportedTotalCount} \u9879\uFF0C\u672C\u6B21\u4EC5\u68C0\u67E5/\u8F6C\u5B58\u524D ${filteredByEpisodeRange ? fileIds.length + skippedCount : fileIds.length} \u9879\uFF09` : "";
     return {
       ok: true,
       channel: "115",
@@ -25521,8 +26182,10 @@ var Pan115OfflineAdapter = class {
       targetCid,
       shareTitle,
       receivedCount: fileIds.length,
+      skippedCount: filteredByEpisodeRange ? skippedCount : void 0,
+      filteredByEpisodeRange: filteredByEpisodeRange || void 0,
       itemNames,
-      message: `\u5DF2\u6210\u529F\u5C06 115 \u5206\u4EAB${shareTitle ? `\u300C${shareTitle}\u300D` : ""}\uFF08\u5171 ${fileIds.length} \u4E2A\u9876\u7EA7\u9879\u76EE\uFF09\u8F6C\u5B58\u81F3\u76EE\u5F55 cid=${targetCid}${truncatedNotice}\u3002`
+      message: `\u5DF2\u6210\u529F\u5C06 115 \u5206\u4EAB${shareTitle ? `\u300C${shareTitle}\u300D` : ""}\uFF08\u5171 ${fileIds.length} \u4E2A\u9879\u76EE\uFF09\u8F6C\u5B58\u81F3\u76EE\u5F55 cid=${targetCid}${episodeFilterNote}${truncatedNotice}\u3002`
     };
   }
   async listOfflineTasksViaOpenApi(safePage, accessToken, refreshToken, allowRefresh = true) {
@@ -25725,15 +26388,615 @@ var Pan115OfflineAdapter = class {
       message: `\u83B7\u53D6\u5230 ${tasks.length} \u6761 115 \u79BB\u7EBF\u4EFB\u52A1\uFF08\u7B2C ${safePage} \u9875\uFF09\u3002`
     };
   }
+  async listSubfolders(parentCid = "0", preloadedCookie) {
+    const cookie = preloadedCookie ?? await this.options.secretStore.getSecret("PAN115_COOKIE");
+    if (!cookie) {
+      return {
+        ok: false,
+        folders: [],
+        errorCode: "MISSING_CREDENTIALS",
+        message: "\u7BA1\u7406 115 \u76EE\u5F55\u9700\u8981\u626B\u7801\u767B\u5F55\u51ED\u8BC1\uFF08PAN115_COOKIE\uFF09\uFF0C\u5F53\u524D\u7CFB\u7EDF\u94A5\u5319\u4E32\u5C1A\u672A\u914D\u7F6E\u3002",
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u626B\u7801\u767B\u5F55\u540E\u91CD\u8BD5\u3002"
+      };
+    }
+    const safeParentCid = parentCid.trim() || "0";
+    const folders = [];
+    const seenCids = /* @__PURE__ */ new Set();
+    const PAGE_LIMIT = 200;
+    const MAX_PAGES = 5;
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const offset = page * PAGE_LIMIT;
+      const endpoint = new URL(`${this.webApiBaseUrl}/files`);
+      endpoint.searchParams.set("aid", "1");
+      endpoint.searchParams.set("cid", safeParentCid);
+      endpoint.searchParams.set("o", "user_ptime");
+      endpoint.searchParams.set("asc", "0");
+      endpoint.searchParams.set("offset", String(offset));
+      endpoint.searchParams.set("show_dir", "1");
+      endpoint.searchParams.set("limit", String(PAGE_LIMIT));
+      endpoint.searchParams.set("snap", "0");
+      endpoint.searchParams.set("record_open_time", "1");
+      endpoint.searchParams.set("format", "json");
+      assertSafeOutboundUrl(endpoint.toString(), {
+        allowedHostSuffixes: ["webapi.115.com", "115.com"]
+      });
+      const res = await this.fetchImpl(endpoint.toString(), {
+        method: "GET",
+        headers: {
+          Cookie: cookie,
+          "User-Agent": DEFAULT_WEB_USER_AGENT,
+          Referer: "https://115.com/",
+          Accept: "application/json"
+        }
+      });
+      const parsed = await parseJsonBody(res);
+      if (!parsed.ok || !parsed.data) {
+        const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+        return {
+          ok: false,
+          folders: [],
+          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+          message: `\u8BFB\u53D6 115 \u76EE\u5F55\u5217\u8868\u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08HTTP ${res.status}\uFF09\uFF0C\u767B\u5F55\u4F1A\u8BDD\u53EF\u80FD\u5DF2\u5931\u6548\u3002`,
+          reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+        };
+      }
+      const payload = parsed.data;
+      const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+      const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+      if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+        return {
+          ok: false,
+          folders: [],
+          errorCode: "COOKIE_EXPIRED",
+          message: `115 \u626B\u7801\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF08code=${rawCode}\uFF09\uFF1A${rawMsg}`,
+          reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+        };
+      }
+      if (!res.ok || !isPositiveState(payload.state)) {
+        return {
+          ok: false,
+          folders: [],
+          errorCode: rawCode || "LIST_FOLDERS_FAILED",
+          message: `\u8BFB\u53D6 115 \u76EE\u5F55\u5931\u8D25\uFF08code=${rawCode || "unknown"}\uFF09\uFF1A${rawMsg}`
+        };
+      }
+      const pageItems = payload.data ?? [];
+      for (const item of pageItems) {
+        const fid = item.fid !== void 0 && item.fid !== null ? String(item.fid).trim() : "";
+        const cid = item.cid !== void 0 && item.cid !== null ? String(item.cid).trim() : "";
+        const name = typeof item.n === "string" ? item.n.trim() : "";
+        if ((!fid || fid === "0") && cid && cid !== "0" && name && !seenCids.has(cid)) {
+          seenCids.add(cid);
+          folders.push({ cid, name });
+        }
+      }
+      if (pageItems.length < PAGE_LIMIT || typeof payload.count === "number" && offset + pageItems.length >= payload.count) {
+        break;
+      }
+    }
+    return {
+      ok: true,
+      folders,
+      message: `\u5DF2\u83B7\u53D6\u76EE\u5F55 cid=${safeParentCid} \u4E0B\u5171 ${folders.length} \u4E2A\u5B50\u76EE\u5F55\u3002`
+    };
+  }
+  async createFolder(parentCid, folderName, cookie) {
+    const endpoint = `${this.webApiBaseUrl}/files/add`;
+    assertSafeOutboundUrl(endpoint, {
+      allowedHostSuffixes: ["webapi.115.com", "115.com"]
+    });
+    const form = new URLSearchParams();
+    form.set("pid", parentCid);
+    form.set("cname", folderName);
+    const res = await this.fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
+        Origin: "https://115.com",
+        Referer: "https://115.com/",
+        Accept: "application/json"
+      },
+      body: form.toString()
+    });
+    const parsed = await parseJsonBody(res);
+    if (!parsed.ok || !parsed.data) {
+      const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+      return {
+        ok: false,
+        errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+        message: `\u521B\u5EFA 115 \u76EE\u5F55\u300C${folderName}\u300D\u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08HTTP ${res.status}\uFF09\u3002`,
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+      };
+    }
+    const payload = parsed.data;
+    const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+    const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+    if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+      return {
+        ok: false,
+        errorCode: "COOKIE_EXPIRED",
+        message: `115 \u626B\u7801\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF08code=${rawCode}\uFF09\uFF1A${rawMsg}`,
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+      };
+    }
+    if (!res.ok || !isPositiveState(payload.state)) {
+      if (rawCode === "20004" || /已存在|exist/i.test(rawMsg)) {
+        return {
+          ok: false,
+          duplicate: true,
+          errorCode: rawCode || "20004",
+          message: `\u76EE\u5F55\u300C${folderName}\u300D\u5DF2\u5B58\u5728\uFF0C\u5C06\u5C1D\u8BD5\u590D\u7528\u73B0\u6709\u76EE\u5F55\u3002`
+        };
+      }
+      return {
+        ok: false,
+        errorCode: rawCode || "CREATE_FOLDER_FAILED",
+        message: `\u521B\u5EFA 115 \u76EE\u5F55\u300C${folderName}\u300D\u5931\u8D25\uFF08code=${rawCode || "unknown"}\uFF09\uFF1A${rawMsg}`
+      };
+    }
+    const cid = String(payload.cid ?? payload.file_id ?? "").trim();
+    if (!cid || cid === "0") {
+      return {
+        ok: false,
+        errorCode: "INVALID_FOLDER_CID",
+        message: `\u521B\u5EFA 115 \u76EE\u5F55\u300C${folderName}\u300D\u6210\u529F\u4F46\u672A\u8FD4\u56DE\u6709\u6548 cid\u3002`
+      };
+    }
+    return {
+      ok: true,
+      cid,
+      message: `\u5DF2\u521B\u5EFA 115 \u76EE\u5F55\u300C${folderName}\u300D(cid=${cid})\u3002`
+    };
+  }
+  async checkFolderExists(cid) {
+    const cookie = await this.options.secretStore.getSecret("PAN115_COOKIE");
+    if (!cookie) {
+      return {
+        ok: false,
+        exists: false,
+        errorCode: "MISSING_CREDENTIALS",
+        message: "\u6821\u9A8C 115 \u76EE\u5F55\u9700\u8981\u626B\u7801\u767B\u5F55\u51ED\u8BC1\uFF08PAN115_COOKIE\uFF09\uFF0C\u5F53\u524D\u7CFB\u7EDF\u94A5\u5319\u4E32\u5C1A\u672A\u914D\u7F6E\u3002",
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u626B\u7801\u767B\u5F55\u540E\u91CD\u8BD5\u3002"
+      };
+    }
+    const safeCid = cid.trim();
+    if (!/^\d+$/.test(safeCid)) {
+      return { ok: true, exists: false, message: `\u65E0\u6548\u7684 115 \u76EE\u5F55 cid\uFF1A${safeCid}` };
+    }
+    const endpoint = new URL(`${this.webApiBaseUrl}/files`);
+    endpoint.searchParams.set("aid", "1");
+    endpoint.searchParams.set("cid", safeCid);
+    endpoint.searchParams.set("offset", "0");
+    endpoint.searchParams.set("limit", "1");
+    endpoint.searchParams.set("show_dir", "1");
+    endpoint.searchParams.set("format", "json");
+    assertSafeOutboundUrl(endpoint.toString(), {
+      allowedHostSuffixes: ["webapi.115.com", "115.com"]
+    });
+    const res = await this.fetchImpl(endpoint.toString(), {
+      method: "GET",
+      headers: {
+        Cookie: cookie,
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
+        Referer: "https://115.com/",
+        Accept: "application/json"
+      }
+    });
+    const parsed = await parseJsonBody(res);
+    if (!parsed.ok || !parsed.data) {
+      const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+      return {
+        ok: false,
+        exists: false,
+        errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+        message: `\u6821\u9A8C 115 \u76EE\u5F55\u8FD4\u56DE\u975E JSON \u54CD\u5E94\uFF08HTTP ${res.status}\uFF09\u3002`,
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+      };
+    }
+    const payload = parsed.data;
+    const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+    const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+    if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+      return {
+        ok: false,
+        exists: false,
+        errorCode: "COOKIE_EXPIRED",
+        message: `115 \u626B\u7801\u4F1A\u8BDD\u5DF2\u5931\u6548\uFF08code=${rawCode}\uFF09\uFF1A${rawMsg}`,
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u91CD\u65B0\u626B\u7801\u767B\u5F55\u3002"
+      };
+    }
+    if (!res.ok || !isPositiveState(payload.state)) {
+      const isExplicitNotFound = res.ok && (rawCode === "50038" || rawCode === "50003" || rawCode === "20003" || /不存在|已删除|not\s*exist/i.test(rawMsg));
+      if (isExplicitNotFound) {
+        return {
+          ok: true,
+          exists: false,
+          message: `\u76EE\u5F55 cid=${safeCid} \u4E0D\u5B58\u5728\u6216\u5DF2\u5220\u9664\uFF08code=${rawCode || "unknown"}\uFF09\u3002`
+        };
+      }
+      return {
+        ok: false,
+        exists: false,
+        errorCode: rawCode || (res.ok ? "CHECK_FOLDER_FAILED" : `HTTP_${res.status}`),
+        message: `\u6821\u9A8C 115 \u76EE\u5F55\u6682\u65F6\u5931\u8D25\uFF08HTTP ${res.status}, code=${rawCode || "unknown"}\uFF09\uFF1A${rawMsg}`
+      };
+    }
+    return { ok: true, exists: true, message: `\u76EE\u5F55 cid=${safeCid} \u5B58\u5728\u3002` };
+  }
+  matchExistingFolder(folders, segment, extraAliases = [], allowPrefixVariant = false) {
+    const exact = folders.find((f) => f.name === segment);
+    if (exact) return exact;
+    const segLower = segment.toLowerCase();
+    const ci = folders.find((f) => f.name.toLowerCase() === segLower);
+    if (ci) return ci;
+    const aliasCandidates = new Set(
+      extraAliases.map((a) => sanitize115FolderName(a).toLowerCase()).filter(Boolean)
+    );
+    const seasonMatch = segment.match(/^Season\s*0?(\d{1,2})$/i);
+    if (seasonMatch?.[1]) {
+      const n = Number(seasonMatch[1]);
+      const pad = String(n).padStart(2, "0");
+      const toZhNum = (num) => {
+        const d = ["", "\u4E00", "\u4E8C", "\u4E09", "\u56DB", "\u4E94", "\u516D", "\u4E03", "\u516B", "\u4E5D"];
+        if (num >= 1 && num <= 9) return d[num];
+        if (num === 10) return "\u5341";
+        if (num > 10 && num < 20) return `\u5341${d[num - 10]}`;
+        if (num === 20) return "\u4E8C\u5341";
+        if (num > 20 && num < 30) return `\u4E8C\u5341${d[num - 20]}`;
+        if (num === 30) return "\u4E09\u5341";
+        return "";
+      };
+      const zh = toZhNum(n);
+      for (const variant of [
+        `season ${pad}`,
+        `season ${n}`,
+        `season${pad}`,
+        `s${pad}`,
+        `s${n}`,
+        `\u7B2C${n}\u5B63`,
+        ...zh ? [`\u7B2C${zh}\u5B63`] : []
+      ]) {
+        aliasCandidates.add(variant);
+      }
+    }
+    for (const f of folders) {
+      if (aliasCandidates.has(f.name.toLowerCase())) {
+        return f;
+      }
+    }
+    if (allowPrefixVariant) {
+      const prefixTargets = [segLower, ...Array.from(aliasCandidates)].filter((p) => p.length >= 2);
+      for (const f of folders) {
+        const fLower = f.name.toLowerCase();
+        for (const p of prefixTargets) {
+          if (fLower.startsWith(p) && fLower.length > p.length) {
+            const rest = fLower.slice(p.length);
+            if (/^\s*(?:[（([【{]|(?:19[5-9]\d|20[0-3]\d)\b)/.test(rest)) {
+              return f;
+            }
+          }
+        }
+      }
+    }
+    return void 0;
+  }
+  async ensureFolderPath(folderPath, baseCid, options) {
+    const startCid = (baseCid ?? this.defaultCid).trim() || "0";
+    const segments = folderPath.split("/").map((s) => sanitize115FolderName(s)).filter(Boolean).slice(0, 6);
+    const normalizedPath = segments.length > 0 ? `/${segments.join("/")}` : "/";
+    const cookie = await this.options.secretStore.getSecret("PAN115_COOKIE");
+    if (!cookie) {
+      return {
+        ok: false,
+        targetCid: startCid,
+        normalizedPath,
+        createdSegments: [],
+        reusedSegments: [],
+        errorCode: "MISSING_CREDENTIALS",
+        message: "\u521B\u5EFA/\u590D\u7528 115 \u76EE\u5F55\u9700\u8981\u626B\u7801\u767B\u5F55\u51ED\u8BC1\uFF08PAN115_COOKIE\uFF09\uFF0C\u5F53\u524D\u7CFB\u7EDF\u94A5\u5319\u4E32\u5C1A\u672A\u914D\u7F6E\u3002",
+        reauthGuidance: "\u8BF7\u4F7F\u7528\u8FD4\u56DE\u7684 115 \u4E8C\u7EF4\u7801\u7F51\u9875\u94FE\u63A5\u626B\u7801\u767B\u5F55\u540E\u91CD\u8BD5\u3002"
+      };
+    }
+    if (segments.length === 0) {
+      return {
+        ok: true,
+        targetCid: startCid,
+        normalizedPath: "/",
+        createdSegments: [],
+        reusedSegments: [],
+        message: `\u4F7F\u7528\u57FA\u7840\u76EE\u5F55 cid=${startCid}\u3002`
+      };
+    }
+    let currentCid = startCid;
+    const createdSegments = [];
+    const reusedSegments = [];
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const seg = segments[segIdx];
+      const segAliases = options?.segmentAliases?.[segIdx] ?? [];
+      const allowPrefixVariant = segIdx === 0;
+      const listed = await this.listSubfolders(currentCid, cookie);
+      if (!listed.ok) {
+        return {
+          ok: false,
+          targetCid: currentCid,
+          normalizedPath,
+          createdSegments,
+          reusedSegments,
+          errorCode: listed.errorCode,
+          message: listed.message,
+          reauthGuidance: listed.reauthGuidance
+        };
+      }
+      const existing = this.matchExistingFolder(listed.folders, seg, segAliases, allowPrefixVariant);
+      if (existing) {
+        currentCid = existing.cid;
+        reusedSegments.push(existing.name);
+        continue;
+      }
+      const created = await this.createFolder(currentCid, seg, cookie);
+      if (created.ok && created.cid) {
+        currentCid = created.cid;
+        createdSegments.push(seg);
+        continue;
+      }
+      if (created.duplicate) {
+        const relisted = await this.listSubfolders(currentCid, cookie);
+        if (!relisted.ok) {
+          return {
+            ok: false,
+            targetCid: currentCid,
+            normalizedPath,
+            createdSegments,
+            reusedSegments,
+            errorCode: relisted.errorCode,
+            message: relisted.message,
+            reauthGuidance: relisted.reauthGuidance
+          };
+        }
+        const recovered = this.matchExistingFolder(
+          relisted.folders,
+          seg,
+          segAliases,
+          allowPrefixVariant
+        );
+        if (recovered) {
+          currentCid = recovered.cid;
+          reusedSegments.push(recovered.name);
+          continue;
+        }
+      }
+      return {
+        ok: false,
+        targetCid: currentCid,
+        normalizedPath,
+        createdSegments,
+        reusedSegments,
+        errorCode: created.errorCode,
+        message: created.message,
+        reauthGuidance: created.reauthGuidance
+      };
+    }
+    return {
+      ok: true,
+      targetCid: currentCid,
+      normalizedPath,
+      createdSegments,
+      reusedSegments,
+      message: `\u5DF2\u5C31\u7EEA 115 \u76EE\u5F55 ${normalizedPath} (cid=${currentCid})\u3002`
+    };
+  }
+  async saveSeasonPack(request) {
+    const rawItems = request.items ?? [];
+    if (rawItems.length === 0 || rawItems.length > 20) {
+      return {
+        ok: false,
+        partialSuccess: false,
+        channel: "115",
+        targetCid: (request.baseCid ?? this.defaultCid).trim() || "0",
+        folderPath: request.folderPath,
+        createdSegments: [],
+        reusedSegments: [],
+        succeededCount: 0,
+        failedCount: rawItems.length === 0 ? 1 : rawItems.length,
+        itemResults: [],
+        errorCode: "INVALID_INPUT",
+        message: "\u6574\u5B63\u6253\u5305\u8F6C\u5B58\u9700\u8981 1 \u5230 20 \u6761\u6709\u6548\u94FE\u63A5\u3002"
+      };
+    }
+    let targetCid = "";
+    let resolvedFolderPath = request.folderPath;
+    let createdSegments = [];
+    let reusedSegments = [];
+    let reusedExistingCid = false;
+    let staleCidForgotten;
+    if (request.targetCidOverride && /^\d+$/.test(request.targetCidOverride.trim())) {
+      const overrideCid = request.targetCidOverride.trim();
+      const existsRes = await this.checkFolderExists(overrideCid);
+      if (!existsRes.ok) {
+        return {
+          ok: false,
+          partialSuccess: false,
+          channel: "115",
+          targetCid: overrideCid,
+          folderPath: request.folderPath,
+          createdSegments: [],
+          reusedSegments: [],
+          succeededCount: 0,
+          failedCount: rawItems.length,
+          itemResults: [],
+          errorCode: existsRes.errorCode,
+          message: existsRes.message,
+          reauthGuidance: existsRes.reauthGuidance
+        };
+      }
+      if (existsRes.exists) {
+        targetCid = overrideCid;
+        reusedExistingCid = true;
+      } else {
+        staleCidForgotten = overrideCid;
+      }
+    }
+    if (!targetCid) {
+      const folderRes = await this.ensureFolderPath(request.folderPath, request.baseCid, {
+        segmentAliases: request.segmentAliases
+      });
+      if (!folderRes.ok) {
+        return {
+          ok: false,
+          partialSuccess: false,
+          channel: "115",
+          targetCid: folderRes.targetCid,
+          folderPath: folderRes.normalizedPath,
+          staleCidForgotten,
+          createdSegments: folderRes.createdSegments,
+          reusedSegments: folderRes.reusedSegments,
+          succeededCount: 0,
+          failedCount: rawItems.length,
+          itemResults: [],
+          errorCode: folderRes.errorCode,
+          message: folderRes.message,
+          reauthGuidance: folderRes.reauthGuidance
+        };
+      }
+      targetCid = folderRes.targetCid;
+      resolvedFolderPath = folderRes.normalizedPath;
+      createdSegments = folderRes.createdSegments;
+      reusedSegments = folderRes.reusedSegments;
+    }
+    const itemResults = [];
+    const shareItems = [];
+    const offlineItems = [];
+    for (const item of rawItems) {
+      const trimmedUrl = item.url.trim();
+      if (isPan115ShareUrl(trimmedUrl)) {
+        shareItems.push({ ...item, url: trimmedUrl });
+      } else if (isSupportedOfflineUri(trimmedUrl)) {
+        offlineItems.push({ ...item, url: trimmedUrl });
+      } else {
+        itemResults.push({
+          candidateIndex: item.candidateIndex,
+          label: item.label,
+          kind: "invalid",
+          ok: false,
+          receivedCount: 0,
+          errorCode: "UNSUPPORTED_URI",
+          message: `\u4E0D\u652F\u6301\u7684 115 \u94FE\u63A5\u534F\u8BAE\uFF1A${trimmedUrl.slice(0, 48)}`
+        });
+      }
+    }
+    let authAbortCode;
+    let authAbortMessage;
+    let authAbortGuidance;
+    for (let i = 0; i < shareItems.length; i += 1) {
+      const share = shareItems[i];
+      if (authAbortCode) {
+        itemResults.push({
+          candidateIndex: share.candidateIndex,
+          label: share.label,
+          kind: "share",
+          ok: false,
+          receivedCount: 0,
+          errorCode: authAbortCode,
+          message: "\u56E0\u524D\u5E8F 115 \u6388\u6743\u5931\u6548\u5DF2\u4E2D\u6B62\uFF0C\u672A\u6267\u884C\u3002"
+        });
+        continue;
+      }
+      const res = await this.saveShareLink({
+        shareUrl: share.url,
+        extractCode: share.extractCode,
+        targetCid,
+        episodeFrom: request.episodeFrom,
+        episodeTo: request.episodeTo
+      });
+      itemResults.push({
+        candidateIndex: share.candidateIndex,
+        label: share.label ?? res.shareTitle,
+        kind: "share",
+        ok: res.ok,
+        receivedCount: res.receivedCount,
+        skippedCount: res.skippedCount,
+        skippedNoMatch: !res.ok && res.errorCode === "NO_MATCHING_EPISODES" ? true : void 0,
+        filteredByEpisodeRange: res.filteredByEpisodeRange,
+        itemNames: res.itemNames,
+        errorCode: res.errorCode,
+        message: res.message
+      });
+      if (!res.ok && (res.errorCode === "COOKIE_EXPIRED" || res.errorCode === "MISSING_CREDENTIALS" || res.errorCode === "INVALID_COOKIE")) {
+        authAbortCode = res.errorCode;
+        authAbortMessage = res.message;
+        authAbortGuidance = res.reauthGuidance;
+      }
+    }
+    for (const off of offlineItems) {
+      if (authAbortCode) {
+        itemResults.push({
+          candidateIndex: off.candidateIndex,
+          label: off.label,
+          kind: "offline",
+          ok: false,
+          receivedCount: 0,
+          errorCode: authAbortCode,
+          message: "\u56E0\u524D\u5E8F 115 \u6388\u6743\u5931\u6548\u5DF2\u4E2D\u6B62\uFF0C\u672A\u6267\u884C\u3002"
+        });
+        continue;
+      }
+      const offlineRes = await this.addOfflineTasks({
+        urls: [off.url],
+        targetCid,
+        confirmedManualReview: request.confirmedManualReview
+      });
+      itemResults.push({
+        candidateIndex: off.candidateIndex,
+        label: off.label,
+        kind: "offline",
+        ok: offlineRes.ok,
+        receivedCount: offlineRes.ok ? 1 : 0,
+        errorCode: offlineRes.errorCode,
+        message: offlineRes.ok ? `\u5DF2\u63D0\u4EA4\u79BB\u7EBF\u4EFB\u52A1\u81F3\u76EE\u5F55 cid=${targetCid}\u3002` : offlineRes.message
+      });
+      if (!offlineRes.ok && (offlineRes.errorCode === "COOKIE_EXPIRED" || offlineRes.errorCode === "MISSING_CREDENTIALS" || offlineRes.errorCode === "INVALID_COOKIE" || offlineRes.errorCode === PAN115_AUTH_EXPIRED_CODE)) {
+        authAbortCode = offlineRes.errorCode;
+        authAbortMessage = offlineRes.message;
+        authAbortGuidance = offlineRes.reauthGuidance;
+      }
+    }
+    const succeededCount = itemResults.filter((r) => r.ok).length;
+    const skippedNoMatchCount = itemResults.filter((r) => r.skippedNoMatch).length;
+    const failedCount = itemResults.filter((r) => !r.ok && !r.skippedNoMatch).length;
+    const partialSuccess = succeededCount > 0 && failedCount > 0;
+    const ok = succeededCount > 0 && failedCount === 0 && !authAbortCode;
+    const skipNote = skippedNoMatchCount > 0 ? `\uFF0C\u53E6\u6709 ${skippedNoMatchCount} \u6761\u65E7\u5206\u4EAB\u65E0\u76EE\u6807\u533A\u95F4\u65B0\u96C6\u6570\u5DF2\u8DF3\u8FC7` : "";
+    const folderActionNote = reusedExistingCid ? "\u7EED\u4F20\u590D\u7528\u539F\u76EE\u5F55" : createdSegments.length > 0 ? `\u65B0\u5EFA\u76EE\u5F55 ${createdSegments.join("/")}` : `\u590D\u7528\u5DF2\u6709\u76EE\u5F55`;
+    const summary = authAbortCode ? `\u76EE\u5F55 ${resolvedFolderPath} (cid=${targetCid}) \u5904\u7406\u4E2D\u68C0\u6D4B\u5230 115 \u6388\u6743\u5931\u6548\uFF08\u5DF2\u6210\u529F ${succeededCount} \u9879\uFF09\uFF1A${authAbortMessage ?? ""}` : ok ? `\u5DF2\u5C06 ${succeededCount} \u6761\u94FE\u63A5\u7EDF\u4E00\u8F6C\u5B58\u81F3 115 \u76EE\u5F55 ${resolvedFolderPath} (cid=${targetCid}\uFF0C${folderActionNote}${skipNote})\u3002` : succeededCount === 0 && skippedNoMatchCount > 0 && failedCount === 0 ? `\u672A\u53D1\u73B0\u7B26\u5408\u6307\u5B9A\u533A\u95F4\u7684\u65B0\u96C6\u6570\uFF08\u5DF2\u8DF3\u8FC7 ${skippedNoMatchCount} \u6761\u65E7\u5206\u4EAB\uFF09\u3002` : `\u5411 115 \u76EE\u5F55 ${resolvedFolderPath} (cid=${targetCid}) \u6279\u91CF\u8F6C\u5B58\u5B8C\u6210\uFF1A\u6210\u529F ${succeededCount} \u9879\uFF0C\u5931\u8D25 ${failedCount} \u9879${skipNote}\u3002`;
+    return {
+      ok,
+      partialSuccess,
+      channel: "115",
+      targetCid,
+      folderPath: resolvedFolderPath,
+      reusedExistingCid,
+      staleCidForgotten,
+      createdSegments,
+      reusedSegments,
+      succeededCount,
+      failedCount,
+      itemResults,
+      errorCode: authAbortCode ?? (ok ? void 0 : "SEASON_PACK_PARTIAL_OR_FAILED"),
+      message: summary,
+      reauthGuidance: authAbortGuidance
+    };
+  }
 };
 
 // src/config.ts
-import { existsSync as existsSync2, readFileSync } from "node:fs";
+import { existsSync as existsSync2, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version2 = (env.BANGUMI_APP_VERSION || "1.0.0").trim();
+  const version2 = (env.BANGUMI_APP_VERSION || "1.1.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version2} (${appUrl})`;
 }
@@ -25749,7 +27012,10 @@ function readRuntimeFileConfig(dataDir) {
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
-      pan115DefaultCid: typeof raw.pan115DefaultCid === "string" ? raw.pan115DefaultCid.trim() || void 0 : void 0,
+      pan115DefaultCid: typeof raw.pan115DefaultCid === "string" && /^\d+$/.test(raw.pan115DefaultCid.trim()) ? raw.pan115DefaultCid.trim() : void 0,
+      pan115RootConfigured: typeof raw.pan115RootConfigured === "boolean" ? raw.pan115RootConfigured : void 0,
+      pan115DefaultFolderLabel: typeof raw.pan115DefaultFolderLabel === "string" ? raw.pan115DefaultFolderLabel.trim().slice(0, 120) || void 0 : void 0,
+      pan115DefaultRemoteAccess: raw.pan115DefaultRemoteAccess === "tunnel" || raw.pan115DefaultRemoteAccess === "local" ? raw.pan115DefaultRemoteAccess : void 0,
       baiduDefaultTargetPath: typeof raw.baiduDefaultTargetPath === "string" ? raw.baiduDefaultTargetPath.trim() || void 0 : void 0,
       httpTimeoutMs: typeof raw.httpTimeoutMs === "number" && Number.isFinite(raw.httpTimeoutMs) && raw.httpTimeoutMs > 0 ? raw.httpTimeoutMs : void 0,
       pansouTimeoutMs: typeof raw.pansouTimeoutMs === "number" && Number.isFinite(raw.pansouTimeoutMs) && raw.pansouTimeoutMs > 0 ? raw.pansouTimeoutMs : void 0
@@ -25758,6 +27024,53 @@ function readRuntimeFileConfig(dataDir) {
     return {};
   }
 }
+function updateRuntimeFileConfig(dataDir, patch) {
+  if (patch.pan115DefaultCid !== void 0 && !/^\d+$/.test(patch.pan115DefaultCid.trim())) {
+    throw new Error(`Invalid pan115DefaultCid: must contain digits only (got "${patch.pan115DefaultCid}")`);
+  }
+  const existing = readRuntimeFileConfig(dataDir);
+  const next = { ...existing };
+  if ("pansouBaseUrl" in patch) {
+    next.pansouBaseUrl = typeof patch.pansouBaseUrl === "string" ? patch.pansouBaseUrl.trim() || void 0 : void 0;
+  }
+  if ("customSearchProviders" in patch && Array.isArray(patch.customSearchProviders)) {
+    next.customSearchProviders = patch.customSearchProviders.map((s) => s.trim()).filter(Boolean);
+  }
+  if ("enableNicheProvider" in patch && typeof patch.enableNicheProvider === "boolean") {
+    next.enableNicheProvider = patch.enableNicheProvider;
+  }
+  if ("nicheProviderUrl" in patch) {
+    next.nicheProviderUrl = typeof patch.nicheProviderUrl === "string" ? patch.nicheProviderUrl.trim() || void 0 : void 0;
+  }
+  if ("pan115DefaultCid" in patch && typeof patch.pan115DefaultCid === "string") {
+    next.pan115DefaultCid = patch.pan115DefaultCid.trim();
+  }
+  if ("pan115RootConfigured" in patch && typeof patch.pan115RootConfigured === "boolean") {
+    next.pan115RootConfigured = patch.pan115RootConfigured;
+  }
+  if ("pan115DefaultFolderLabel" in patch) {
+    next.pan115DefaultFolderLabel = typeof patch.pan115DefaultFolderLabel === "string" ? patch.pan115DefaultFolderLabel.trim().slice(0, 120) || void 0 : void 0;
+  }
+  if ("pan115DefaultRemoteAccess" in patch && (patch.pan115DefaultRemoteAccess === "local" || patch.pan115DefaultRemoteAccess === "tunnel")) {
+    next.pan115DefaultRemoteAccess = patch.pan115DefaultRemoteAccess;
+  }
+  if ("baiduDefaultTargetPath" in patch && typeof patch.baiduDefaultTargetPath === "string") {
+    next.baiduDefaultTargetPath = patch.baiduDefaultTargetPath.trim() || void 0;
+  }
+  if ("httpTimeoutMs" in patch && typeof patch.httpTimeoutMs === "number" && Number.isFinite(patch.httpTimeoutMs) && patch.httpTimeoutMs > 0) {
+    next.httpTimeoutMs = patch.httpTimeoutMs;
+  }
+  if ("pansouTimeoutMs" in patch && typeof patch.pansouTimeoutMs === "number" && Number.isFinite(patch.pansouTimeoutMs) && patch.pansouTimeoutMs > 0) {
+    next.pansouTimeoutMs = patch.pansouTimeoutMs;
+  }
+  mkdirSync(dataDir, { recursive: true });
+  const filePath = join(dataDir, "config.json");
+  const tmpPath = `${filePath}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}
+`, "utf8");
+  renameSync(tmpPath, filePath);
+  return next;
+}
 function loadConfig(env = process.env) {
   const dataDir = env.STARFIRE_DATA_DIR?.trim() || env.PLUGIN_DATA?.trim() || void 0;
   const fileCfg = readRuntimeFileConfig(dataDir);
@@ -25765,6 +27078,14 @@ function loadConfig(env = process.env) {
   const customSearchProviders = envCustomProviders.length > 0 ? envCustomProviders : fileCfg.customSearchProviders ?? [];
   const envHttpTimeout = env.STARFIRE_HTTP_TIMEOUT_MS ? Number(env.STARFIRE_HTTP_TIMEOUT_MS) : void 0;
   const envPansouTimeout = env.STARFIRE_PANSOU_TIMEOUT_MS ? Number(env.STARFIRE_PANSOU_TIMEOUT_MS) : void 0;
+  const envRemote = env.STARFIRE_PAN115_REMOTE_ACCESS?.trim().toLowerCase();
+  const pan115DefaultRemoteAccess = envRemote === "tunnel" || envRemote === "local" ? envRemote : fileCfg.pan115DefaultRemoteAccess ?? "local";
+  const envDefaultCid = env.PAN115_DEFAULT_CID?.trim();
+  const envCidValid = Boolean(envDefaultCid && /^\d+$/.test(envDefaultCid));
+  const pan115DefaultCid = envCidValid ? envDefaultCid : fileCfg.pan115DefaultCid ?? "0";
+  const pan115RootConfigured = envCidValid || fileCfg.pan115RootConfigured === true;
+  const envOverridesFileCid = envCidValid && fileCfg.pan115DefaultCid !== void 0 && envDefaultCid !== fileCfg.pan115DefaultCid;
+  const pan115DefaultFolderLabel = envOverridesFileCid ? pan115DefaultCid === "0" ? "/" : void 0 : fileCfg.pan115DefaultFolderLabel || (pan115DefaultCid === "0" ? "/" : void 0);
   return {
     dataDir,
     pansouBaseUrl: env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0,
@@ -25772,7 +27093,10 @@ function loadConfig(env = process.env) {
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
     nicheProviderUrl: env.STARFIRE_NICHE_PROVIDER_URL?.trim() || fileCfg.nicheProviderUrl || void 0,
-    pan115DefaultCid: env.PAN115_DEFAULT_CID?.trim() || fileCfg.pan115DefaultCid || "0",
+    pan115DefaultCid,
+    pan115RootConfigured,
+    pan115DefaultFolderLabel,
+    pan115DefaultRemoteAccess,
     baiduDefaultTargetPath: env.BAIDU_DEFAULT_TARGET_PATH?.trim() || fileCfg.baiduDefaultTargetPath || "/StarfireDownloads",
     metadataCacheTtlMs: Number(env.STARFIRE_CACHE_TTL_MS || 15 * 60 * 1e3),
     httpTimeoutMs: envHttpTimeout && Number.isFinite(envHttpTimeout) && envHttpTimeout > 0 ? envHttpTimeout : fileCfg.httpTimeoutMs ?? 1e4,
@@ -25993,7 +27317,7 @@ var PluggableNicheProvider = class {
 // src/metadata/intent.ts
 var ANIME_HINTS = /(?:番剧|新番|动漫|动画|ova|oad|剧场版|anime|bangumi|bgm|日漫|国漫|轻改|漫改|葬送的芙莉莲|进击的巨人|鬼灭之刃|咒术回战|间谍过家家|海贼王|火影忍者|eva|新世纪福音战士)/i;
 var DOCUMENTARY_HINTS = /(?:纪录片|记录片|documentary|bbc|nhk|国家地理|planet earth)/i;
-var TV_HINTS = /(?:第\s*\d+\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|series|season)/i;
+var TV_HINTS = /(?:第\s*[一二三四五六七八九十两\d]+\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|更新至\s*第?\d+[集话話]|series|season)/i;
 var MOVIE_HINTS = /(?:电影|影片|大片|院线|movie|film|蓝光|remux)/i;
 var NICHE_HINTS = /(?:番号|无码|有码|\bav\b|\b(?!(?:bd|hd|sd|web|hevc|avc|hdr|dts|aac|uhd|remux|bdrip|webrip|x264|x265|h264|h265|hal)-)[a-z]{2,6}-\d{3,5}\b(?![pi]\b))/i;
 function parseMediaIntent(rawQuery) {
@@ -26007,21 +27331,94 @@ function parseMediaIntent(rawQuery) {
   }
   let season;
   let episode;
-  const seMatch = working.match(/\bs(\d{1,2})\s*e(\d{1,3})\b/i);
-  if (seMatch?.[1] && seMatch?.[2]) {
+  let episodeFrom;
+  let episodeTo;
+  const seRangeMatch = working.match(
+    /\bs(\d{1,2})\s*e[pp]?(\d{1,3})\s*[-~至到]\s*(?:s\d{1,2}\s*)?(?:e[pp]?)?(\d{1,3})\b/i
+  );
+  const seAfterMatch = !seRangeMatch ? working.match(/\bs(\d{1,2})\s*e[pp]?(\d{1,3})\s*(?:之后|以后|后面|往后)/i) : null;
+  const seFromMatch = !seRangeMatch && !seAfterMatch ? working.match(/\bs(\d{1,2})\s*e[pp]?(\d{1,3})\s*(?:开始|起|\+)/i) : null;
+  const seMatch = !seRangeMatch && !seAfterMatch && !seFromMatch ? working.match(/\bs(\d{1,2})\s*e(\d{1,3})\b/i) : null;
+  if (seRangeMatch?.[1] && seRangeMatch?.[2] && seRangeMatch?.[3]) {
+    const s = Number(seRangeMatch[1]);
+    const a = Number(seRangeMatch[2]);
+    const b = Number(seRangeMatch[3]);
+    if (s >= 1 && s <= 30 && a >= 1 && b >= a && b <= 500) {
+      season = s;
+      episodeFrom = a;
+      episodeTo = b;
+      working = working.replace(seRangeMatch[0], " ");
+    }
+  } else if (seAfterMatch?.[1] && seAfterMatch?.[2]) {
+    const s = Number(seAfterMatch[1]);
+    const n = Number(seAfterMatch[2]);
+    if (s >= 1 && s <= 30 && n >= 1 && n < 500) {
+      season = s;
+      episodeFrom = n + 1;
+      working = working.replace(seAfterMatch[0], " ");
+    }
+  } else if (seFromMatch?.[1] && seFromMatch?.[2]) {
+    const s = Number(seFromMatch[1]);
+    const n = Number(seFromMatch[2]);
+    if (s >= 1 && s <= 30 && n >= 1 && n <= 500) {
+      season = s;
+      episodeFrom = n;
+      working = working.replace(seFromMatch[0], " ");
+    }
+  } else if (seMatch?.[1] && seMatch?.[2]) {
     season = Number(seMatch[1]);
     episode = Number(seMatch[2]);
     working = working.replace(seMatch[0], " ");
   } else {
-    const sMatch = working.match(/\bs(\d{1,2})\b/i) ?? working.match(/第\s*(\d{1,2})\s*季/);
+    const sMatch = working.match(/\bs(\d{1,2})\b/i) ?? working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/);
     if (sMatch?.[1]) {
-      season = Number(sMatch[1]);
-      working = working.replace(sMatch[0], " ");
+      const parsedS = parseChineseNumber(sMatch[1]);
+      if (parsedS && parsedS >= 1 && parsedS <= 30) {
+        season = parsedS;
+        working = working.replace(sMatch[0], " ");
+      }
     }
-    const eMatch = working.match(/\bep?(\d{1,3})\b/i) ?? working.match(/第\s*(\d{1,3})\s*[集话話]/);
-    if (eMatch?.[1]) {
-      episode = Number(eMatch[1]);
-      working = working.replace(eMatch[0], " ");
+    const rangeMatch = working.match(
+      /第?\s*([一二三四五六七八九十两\d]{1,3})\s*[集话話]?\s*[-~至到]\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[集话話]/
+    ) ?? working.match(/\be[pp]?(\d{1,3})\s*[-~至到]\s*(?:e[pp]?)?(\d{1,3})\b/i);
+    if (rangeMatch?.[1] && rangeMatch?.[2]) {
+      const a = parseChineseNumber(rangeMatch[1]);
+      const b = parseChineseNumber(rangeMatch[2]);
+      if (a && b && a >= 1 && b >= a && b <= 500) {
+        episodeFrom = a;
+        episodeTo = b;
+        working = working.replace(rangeMatch[0], " ");
+      }
+    }
+    if (episodeFrom === void 0) {
+      const afterMatch = working.match(/第?\s*([一二三四五六七八九十两\d]{1,3})\s*[集话話]\s*(?:之后|以后|后面|往后)/) ?? working.match(/\be[pp]?(\d{1,3})\s*(?:之后|以后|后面|往后)/i);
+      if (afterMatch?.[1]) {
+        const n = parseChineseNumber(afterMatch[1]);
+        if (n && n >= 1 && n < 500) {
+          episodeFrom = n + 1;
+          working = working.replace(afterMatch[0], " ");
+        }
+      }
+    }
+    if (episodeFrom === void 0) {
+      const fromMatch = working.match(/从?\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[集话話]\s*(?:开始|起)/) ?? working.match(/从?\s*\be[pp]?(\d{1,3})\s*(?:开始|起|\+)/i);
+      if (fromMatch?.[1]) {
+        const n = parseChineseNumber(fromMatch[1]);
+        if (n && n >= 1 && n <= 500) {
+          episodeFrom = n;
+          working = working.replace(fromMatch[0], " ");
+        }
+      }
+    }
+    if (episodeFrom === void 0) {
+      const eMatch = working.match(/\bep?(\d{1,3})\b/i) ?? working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*[集话話]/);
+      if (eMatch?.[1]) {
+        const n = parseChineseNumber(eMatch[1]);
+        if (n && n >= 1 && n <= 500) {
+          episode = n;
+          working = working.replace(eMatch[0], " ");
+        }
+      }
     }
   }
   let preferredResolution;
@@ -26064,13 +27461,13 @@ function parseMediaIntent(rawQuery) {
     mediaType = "anime";
   } else if (DOCUMENTARY_HINTS.test(trimmed)) {
     mediaType = "documentary";
-  } else if (season !== void 0 || episode !== void 0 || TV_HINTS.test(trimmed)) {
+  } else if (season !== void 0 || episode !== void 0 || episodeFrom !== void 0 || episodeTo !== void 0 || TV_HINTS.test(trimmed)) {
     mediaType = "tv";
   } else if (MOVIE_HINTS.test(trimmed)) {
     mediaType = "movie";
   }
-  const cleanedTitle = working.replace(
-    /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕)/gi,
+  const cleanedTitle = working.replace(/(?:更新至|更至)\s*第?\s*\d{1,3}\s*[集话話]/g, " ").replace(
+    /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕|所有的内容|所有内容|全部内容|更新的集数|最新集数|新集数|后面的|之后的|以后|之后)/gi,
     " "
   ).replace(/[《》「」【】[\]()（）,，。！？!?:：/]+/g, " ").replace(/\s+/g, " ").trim();
   return {
@@ -26080,6 +27477,8 @@ function parseMediaIntent(rawQuery) {
     year,
     season,
     episode,
+    episodeFrom,
+    episodeTo,
     preferredResolution,
     preferredSubtitle,
     includeNiche
@@ -26776,6 +28175,7 @@ function filterAndRankCandidates(rawItems, options) {
       sizeBytes: effectiveSizeBytes,
       sizeLabel: formatBytes(effectiveSizeBytes, effectiveSizeLabel),
       fileCount: item.fileCount,
+      fileNames: item.fileNames && item.fileNames.length > 0 ? item.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30) : void 0,
       resolutionTags,
       subtitleTags,
       similarityScore,
@@ -26915,6 +28315,12 @@ var SearchAggregator = class {
       if (info.fileCount && updated.fileCount === void 0) {
         updated.fileCount = info.fileCount;
       }
+      if (info.fileNames && info.fileNames.length > 0) {
+        updated.fileNames = info.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30);
+      }
+      if (info.fileListTruncated !== void 0) {
+        updated.fileListTruncated = info.fileListTruncated;
+      }
       const reassessed = assessCandidateRisk(
         {
           provider: updated.provider,
@@ -26943,7 +28349,7 @@ var SearchAggregator = class {
     const reindexed = enriched.map((c, idx) => ({ ...c, index: idx + 1 }));
     return { candidates: reindexed, deadCount };
   }
-  async search(options) {
+  async search(options, runtimeContext) {
     const resolved = await this.metadataService.resolve(options.query, {
       mediaType: options.mediaType,
       year: options.year,
@@ -27001,16 +28407,196 @@ var SearchAggregator = class {
       filteredOutCount += Math.max(0, enriched.candidates.length - sliced.length);
       candidates = sliced.map((c, idx) => ({ ...c, index: idx + 1 }));
     }
+    const rememberedFolders = runtimeContext?.rememberedFolders ?? runtimeContext?.lookupRememberedFolders?.(resolved.primary, intent);
+    const seasonGroups = buildSeasonPacks({
+      seriesTitle: resolved.primary?.title ?? intent.cleanedTitle,
+      mediaType: resolved.primary?.mediaType ?? intent.mediaType,
+      requestedSeason: options.season ?? intent.season,
+      episodeFrom: options.episodeFrom ?? intent.episodeFrom,
+      episodeTo: options.episodeTo ?? intent.episodeTo,
+      rememberedFolders,
+      defaultRootLabel: runtimeContext?.defaultRootLabel,
+      candidates,
+      episodeCountHint: resolved.primary?.episodeCount
+    });
     return {
       intent,
       metadata: resolved.primary,
       metadataWarnings: resolved.warnings,
       candidates,
+      seasonGroups,
       totalRawCount: rawItems.length,
       filteredOutCount,
       providerErrors,
       usedDemoMode
     };
+  }
+};
+
+// src/storage/series-folders.ts
+import { existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, writeFileSync as writeFileSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+var STORE_FILENAME = "series-folders.json";
+var MAX_ENTRIES = 500;
+var MAX_EPISODES_PER_ENTRY = 500;
+function normalizeLookupToken(raw) {
+  return raw.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "").trim();
+}
+function isCanonicalExternalId(externalId) {
+  if (!externalId) return false;
+  const trimmed = externalId.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("query:");
+}
+function entryMatchesSeries(entry, lookup) {
+  if (isCanonicalExternalId(lookup.externalId) && isCanonicalExternalId(entry.externalId)) {
+    return entry.externalId === lookup.externalId;
+  }
+  const lookupTokens = /* @__PURE__ */ new Set();
+  const mainLookup = normalizeLookupToken(lookup.seriesTitle);
+  if (mainLookup) lookupTokens.add(mainLookup);
+  for (const a of lookup.aliases ?? []) {
+    const t = normalizeLookupToken(a);
+    if (t) lookupTokens.add(t);
+  }
+  if (lookupTokens.size === 0) return false;
+  const entryMain = normalizeLookupToken(entry.seriesTitle);
+  if (entryMain && lookupTokens.has(entryMain)) return true;
+  for (const a of entry.aliases ?? []) {
+    const t = normalizeLookupToken(a);
+    if (t && lookupTokens.has(t)) return true;
+  }
+  return false;
+}
+var SeriesFolderStore = class {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.filePath = dataDir ? join2(dataDir, STORE_FILENAME) : void 0;
+    this.memoryEntries = this.loadFromDisk();
+  }
+  filePath;
+  memoryEntries = [];
+  loadFromDisk() {
+    if (!this.filePath || !existsSync3(this.filePath)) return [];
+    try {
+      const raw = JSON.parse(readFileSync2(this.filePath, "utf8"));
+      if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) return [];
+      return raw.entries.filter(
+        (e) => Boolean(e) && typeof e === "object" && typeof e.seriesTitle === "string" && typeof e.targetCid === "string" && /^\d+$/.test(e.targetCid) && typeof e.folderPath === "string" && typeof e.seasonNumber === "number" && Number.isInteger(e.seasonNumber) && e.seasonNumber >= 0
+      ).map((e) => ({
+        externalId: typeof e.externalId === "string" ? e.externalId : void 0,
+        seriesTitle: e.seriesTitle,
+        aliases: Array.isArray(e.aliases) ? e.aliases.filter((a) => typeof a === "string" && a.trim().length > 0).slice(0, 20) : [],
+        seasonNumber: e.seasonNumber,
+        baseCid: typeof e.baseCid === "string" && /^\d+$/.test(e.baseCid) ? e.baseCid : "0",
+        targetCid: e.targetCid,
+        folderPath: e.folderPath,
+        relativeFolderPath: typeof e.relativeFolderPath === "string" && e.relativeFolderPath.trim().length > 0 ? e.relativeFolderPath.trim() : void 0,
+        transferredEpisodes: Array.isArray(e.transferredEpisodes) ? Array.from(
+          new Set(
+            e.transferredEpisodes.filter(
+              (n) => typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 1e3
+            )
+          )
+        ).sort((a, b) => a - b).slice(-MAX_EPISODES_PER_ENTRY) : [],
+        updatedAt: typeof e.updatedAt === "string" ? e.updatedAt : (/* @__PURE__ */ new Date()).toISOString()
+      }));
+    } catch {
+      return [];
+    }
+  }
+  persist(entries) {
+    const trimmed = [...entries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_ENTRIES);
+    this.memoryEntries = trimmed;
+    if (!this.filePath || !this.dataDir) return;
+    mkdirSync2(this.dataDir, { recursive: true });
+    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    const payload = { version: 1, entries: trimmed };
+    writeFileSync2(tmpPath, `${JSON.stringify(payload, null, 2)}
+`, "utf8");
+    renameSync2(tmpPath, this.filePath);
+  }
+  getCurrentEntries() {
+    if (this.filePath) {
+      this.memoryEntries = this.loadFromDisk();
+    }
+    return this.memoryEntries;
+  }
+  find(lookup) {
+    const entries = this.getCurrentEntries();
+    const targetSeason = lookup.seasonNumber;
+    if (targetSeason === void 0) return void 0;
+    if (isCanonicalExternalId(lookup.externalId)) {
+      const exact = entries.find(
+        (e) => e.seasonNumber === targetSeason && e.externalId === lookup.externalId
+      );
+      if (exact) return exact;
+    }
+    return entries.find((e) => e.seasonNumber === targetSeason && entryMatchesSeries(e, lookup));
+  }
+  findAllForSeries(lookup) {
+    const entries = this.getCurrentEntries();
+    const out = /* @__PURE__ */ new Map();
+    for (const e of entries) {
+      if (isCanonicalExternalId(lookup.externalId) && e.externalId === lookup.externalId && !out.has(e.seasonNumber)) {
+        out.set(e.seasonNumber, e);
+      }
+    }
+    for (const e of entries) {
+      if (!out.has(e.seasonNumber) && entryMatchesSeries(e, lookup)) {
+        out.set(e.seasonNumber, e);
+      }
+    }
+    return out;
+  }
+  remember(record2) {
+    if (!/^\d+$/.test(record2.targetCid)) {
+      throw new Error(`Invalid targetCid for series folder memory: ${record2.targetCid}`);
+    }
+    const entries = [...this.getCurrentEntries()];
+    const existingIdx = entries.findIndex(
+      (e) => e.seasonNumber === record2.seasonNumber && entryMatchesSeries(e, record2)
+    );
+    const cleanAliases = Array.from(
+      new Set(
+        [
+          ...existingIdx >= 0 ? entries[existingIdx].aliases : [],
+          record2.seriesTitle,
+          ...record2.aliases
+        ].map((a) => a.trim()).filter(Boolean)
+      )
+    ).slice(0, 20);
+    const mergedEpisodes = Array.from(
+      /* @__PURE__ */ new Set([
+        ...existingIdx >= 0 ? entries[existingIdx].transferredEpisodes : [],
+        ...record2.transferredEpisodes.filter((n) => Number.isInteger(n) && n >= 1 && n <= 1e3)
+      ])
+    ).sort((a, b) => a - b).slice(-MAX_EPISODES_PER_ENTRY);
+    const merged = {
+      externalId: isCanonicalExternalId(record2.externalId) ? record2.externalId : existingIdx >= 0 ? entries[existingIdx].externalId : record2.externalId,
+      seriesTitle: record2.seriesTitle.trim(),
+      aliases: cleanAliases,
+      seasonNumber: record2.seasonNumber,
+      baseCid: /^\d+$/.test(record2.baseCid) ? record2.baseCid : "0",
+      targetCid: record2.targetCid,
+      folderPath: record2.folderPath.trim(),
+      relativeFolderPath: record2.relativeFolderPath?.trim() || (existingIdx >= 0 ? entries[existingIdx].relativeFolderPath : void 0),
+      transferredEpisodes: mergedEpisodes,
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (existingIdx >= 0) {
+      entries[existingIdx] = merged;
+    } else {
+      entries.unshift(merged);
+    }
+    this.persist(entries);
+    return merged;
+  }
+  forgetTargetCid(targetCid) {
+    const entries = this.getCurrentEntries();
+    const filtered = entries.filter((e) => e.targetCid !== targetCid);
+    if (filtered.length === entries.length) return false;
+    this.persist(filtered);
+    return true;
   }
 };
 
@@ -27197,6 +28783,27 @@ function formatCliMarkdownResults(result) {
 \u672A\u627E\u5230\u7B26\u5408\u6761\u4EF6\u7684\u5019\u9009\u8D44\u6E90\uFF08\u5171\u83B7\u53D6 ${result.totalRawCount} \u6761\uFF0C\u8FC7\u6EE4 ${result.filteredOutCount} \u6761\uFF09\u3002\u5EFA\u8BAE\u653E\u5BBD\u753B\u8D28/\u5E74\u4EFD\u6761\u4EF6\u6216\u68C0\u67E5 PanSou \u670D\u52A1\u72B6\u6001\u3002`
     );
     return lines.join("\n");
+  }
+  if (result.seasonGroups && result.seasonGroups.length > 0) {
+    lines.push("\n#### \u{1F4FA} \u6309\u5B63\u6574\u7406\u4E0E\u4E00\u952E\u6253\u5305\u65B9\u6848\uFF08\u7EDF\u4E00\u8F6C\u5B58\u81F3\u540C\u4E00 115 \u76EE\u5F55\uFF09\n");
+    lines.push("| \u5B63\u522B | \u96C6\u6570\u8986\u76D6 | \u62FC\u88C5\u94FE\u63A5 | \u76EE\u6807 115 \u76EE\u5F55 | `packId` |");
+    lines.push("| :--- | :--- | :---: | :--- | :--- |");
+    for (const pack of result.seasonGroups) {
+      const idxList = pack.candidateIndices.map((i) => `#${i}`).join(" + ");
+      const modeTag = pack.packMode === "complete_pack" ? "\u6574\u5B63" : pack.packMode === "assembled_scattered" ? `\u62FC\u88C5${pack.candidateIndices.length}\u6761` : pack.packMode === "multi_season_bundle" ? "\u591A\u5B63" : "\u5355\u6761";
+      const displayPath = pack.displayFolderPath || pack.recommendedFolderPath;
+      const reuseBadge = pack.reusingExistingFolder ? " (\u7EED\u4F20)" : "";
+      lines.push(
+        `| ${escapeMarkdownCell(pack.seasonLabel)} | ${escapeMarkdownCell(pack.coverageLabel)} | ${escapeMarkdownCell(`${modeTag} (${idxList})`)} | \`${escapeMarkdownCell(displayPath)}\`${reuseBadge} | \`${pack.packId}\` |`
+      );
+    }
+    const packNotes = result.seasonGroups.flatMap(
+      (g) => g.notes.map((n) => `- **${g.seasonLabel}**: ${n}`)
+    );
+    if (packNotes.length > 0) {
+      lines.push("");
+      lines.push(...packNotes);
+    }
   }
   lines.push(
     `
@@ -27472,6 +29079,81 @@ function renderResultsCardHtml(initialPayload) {
       border: 1px solid var(--border);
       color: var(--text);
     }
+    .season-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .section-title {
+      margin: 2px 0 0 0;
+      font-size: 13px;
+      font-weight: 700;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .season-card {
+      background: linear-gradient(135deg, rgba(30, 58, 138, 0.35), rgba(15, 23, 42, 0.92));
+      border: 1px solid #2563eb;
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .season-main { flex: 1; min-width: 0; }
+    .season-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .season-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .season-mode {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+    }
+    .season-meta {
+      font-size: 12px;
+      color: #cbd5e1;
+      overflow-wrap: anywhere;
+    }
+    .season-folder {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #93c5fd;
+      overflow-wrap: anywhere;
+    }
+    .season-warn {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #fde68a;
+      overflow-wrap: anywhere;
+    }
+    .btn-season {
+      background: linear-gradient(135deg, #2563eb, #0284c7);
+      padding: 10px 14px;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
     .status-toast {
       background: #0b1220;
       border: 1px solid var(--border);
@@ -27496,8 +29178,10 @@ function renderResultsCardHtml(initialPayload) {
       .header-card { flex-direction: column; align-items: flex-start; }
       .poster { width: 64px; height: 92px; }
       .item-card { flex-direction: column; align-items: stretch; }
+      .season-card { flex-direction: column; align-items: stretch; }
       .item-actions { flex-direction: row; flex-wrap: wrap; }
       .btn { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: center; }
+      .btn-season { flex: none; width: 100%; }
     }
   </style>
 </head>
@@ -27562,6 +29246,67 @@ function renderResultsCardHtml(initialPayload) {
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];
+        const seasonGroups = Array.isArray(data.seasonGroups) ? data.seasonGroups : [];
+        let seasonsHtml = '';
+        if (seasonGroups.length > 0) {
+          seasonsHtml =
+            '<section class="season-section">' +
+              '<h2 class="section-title">\u{1F4FA} \u6309\u5B63\u6574\u7406\u4E0E\u4E00\u952E\u6253\u5305\uFF08\u7EDF\u4E00\u5B58\u5165\u540C\u4E00 115 \u76EE\u5F55\uFF09</h2>' +
+              seasonGroups.map(function (g) {
+                const indices = Array.isArray(g.candidateIndices) ? g.candidateIndices : [];
+                const modeLabel = g.packMode === "complete_pack"
+                  ? "\u6574\u5B63\u5355\u94FE"
+                  : (g.packMode === "assembled_scattered"
+                    ? "\u96F6\u6563\u62FC\u88C5 \xB7 " + indices.length + " \u6761\u94FE\u63A5"
+                    : (g.packMode === "multi_season_bundle" ? "\u591A\u5B63\u5408\u96C6" : "\u5355\u6761\u5019\u9009"));
+                const idxBadges = indices.map(function (i) { return "#" + i; }).join(" + ");
+                const shareCnt = Number(g.shareLinkCount || 0);
+                const offCnt = Number(g.offlineLinkCount || 0);
+                const channelParts = [];
+                if (shareCnt > 0) channelParts.push(shareCnt + " \u6761 115 \u5206\u4EAB");
+                if (offCnt > 0) channelParts.push(offCnt + " \u6761\u79BB\u7EBF\u4EFB\u52A1\uFF08\u9700\u6838\u5BF9\uFF09");
+                const channelSummary = channelParts.length ? " \xB7 " + channelParts.join(" / ") : "";
+                const displayPath = g.displayFolderPath || g.recommendedFolderPath;
+                const reuseTag = g.reusingExistingFolder
+                  ? '<span class="season-mode" style="background:rgba(16,185,129,0.18);color:#6ee7b7;border-color:rgba(16,185,129,0.45);">\u7EED\u4F20\u81F3\u5DF2\u6709\u76EE\u5F55</span>'
+                  : '';
+                const epTag = (g.episodeFrom != null || g.episodeTo != null)
+                  ? '<span class="tag-chip">\u589E\u91CF ' + escapeHtml(
+                      g.episodeFrom != null && g.episodeTo != null
+                        ? "E" + String(g.episodeFrom).padStart(2, "0") + "-E" + String(g.episodeTo).padStart(2, "0")
+                        : (g.episodeFrom != null ? "E" + String(g.episodeFrom).padStart(2, "0") + " \u8D77" : "\u81F3 E" + String(g.episodeTo).padStart(2, "0"))
+                    ) + '</span>'
+                  : '';
+                const offlineWarn = offCnt > 0
+                  ? '<div class="season-warn">\u26A0 \u5305\u542B\u79BB\u7EBF\u94FE\u63A5\uFF0C\u8BF7\u5728\u5BA1\u6279\u5F39\u7A97\u4E2D\u4EBA\u5DE5\u6838\u5BF9\u6587\u4EF6\u540D\u3001\u4F53\u79EF\u4E0E\u98CE\u9669\u540E\u518D\u786E\u8BA4\u3002</div>'
+                  : '';
+                const warnHtml = Array.isArray(g.notes) && g.notes.length
+                  ? '<div class="season-warn">\u2139 ' + escapeHtml(g.notes.join("\uFF1B")) + '</div>'
+                  : '';
+                return (
+                  '<article class="season-card">' +
+                    '<div class="season-main">' +
+                      '<div class="season-title-row">' +
+                        '<span class="season-name">' + escapeHtml(g.seasonLabel) + '</span>' +
+                        '<span class="season-mode">' + escapeHtml(modeLabel) + '</span>' +
+                        reuseTag +
+                        epTag +
+                        '<span class="tag-chip">' + escapeHtml(g.coverageLabel) + '</span>' +
+                      '</div>' +
+                      '<div class="season-meta">\u5305\u542B\u5019\u9009\uFF1A' + escapeHtml(idxBadges) + escapeHtml(channelSummary) + ' \xB7 \u76EE\u6807\u76EE\u5F55\uFF1A</div>' +
+                      '<code class="season-folder">' + escapeHtml(displayPath) + '</code>' +
+                      offlineWarn +
+                      warnHtml +
+                    '</div>' +
+                    '<button class="btn btn-season" data-action="pan115-season-pack" data-pack-id="' + escapeHtml(g.packId) + '">' +
+                      (g.reusingExistingFolder ? '\u4E00\u952E\u7EED\u4F20\u81F3\u539F\u76EE\u5F55' : '\u4E00\u952E\u8F6C\u5B58\u6574\u5B63\u81F3\u540C\u76EE\u5F55') +
+                    '</button>' +
+                  '</article>'
+                );
+              }).join("") +
+            '</section>';
+        }
+
         let listHtml = '';
 
         if (items.length === 0) {
@@ -27626,6 +29371,7 @@ function renderResultsCardHtml(initialPayload) {
           metaWarnBanner +
           demoBanner +
           '<div id="status-toast" class="status-toast"></div>' +
+          seasonsHtml +
           listHtml;
 
         root.querySelectorAll("button[data-action]").forEach(function (btn) {
@@ -27637,6 +29383,40 @@ function renderResultsCardHtml(initialPayload) {
                 navigator.clipboard.writeText(txt).catch(function () {});
               }
               showStatus("\u5DF2\u590D\u5236\u8D44\u6E90\u94FE\u63A5\u4E0E\u63D0\u53D6\u7801\uFF0C\u53EF\u5728\u7F51\u76D8\u5BA2\u6237\u7AEF\u76F4\u63A5\u7C98\u8D34\u3002");
+              return;
+            }
+            if (action === "pan115-season-pack") {
+              const packId = btn.getAttribute("data-pack-id") || "";
+              const pack = seasonGroups.find(function (g) { return g.packId === packId; });
+              if (!pack) return;
+              const expectedIndices = Array.isArray(pack.candidateIndices) ? pack.candidateIndices : [];
+              const explicitItems = expectedIndices
+                .map(function (i) { return items.find(function (x) { return x.index === i; }); })
+                .filter(Boolean)
+                .map(function (c) {
+                  return {
+                    url: c.url,
+                    extractCode: c.extractCode,
+                    label: c.title
+                  };
+                });
+              if (explicitItems.length === 0 || explicitItems.length !== expectedIndices.length) {
+                showStatus("\u26A0 \u6253\u5305\u65B9\u6848\u5F15\u7528\u5DF2\u5931\u6548\u6216\u7F3A\u5C11\u5019\u9009\u94FE\u63A5\uFF0C\u8BF7\u91CD\u65B0\u6267\u884C\u68C0\u7D22\u540E\u518D\u8BD5\u3002");
+                return;
+              }
+              const argsPayload = {
+                packId: pack.packId,
+                folderPath: pack.recommendedFolderPath,
+                items: explicitItems
+              };
+              if (pack.existingTargetCid) argsPayload.existingTargetCid = pack.existingTargetCid;
+              if (pack.episodeFrom != null) argsPayload.episodeFrom = pack.episodeFrom;
+              if (pack.episodeTo != null) argsPayload.episodeTo = pack.episodeTo;
+              sendMcpAppRequest("tools/call", {
+                name: "save_115_season_pack",
+                arguments: argsPayload
+              });
+              showStatus("\u5DF2\u5411 Antigravity \u53D1\u8D77\u300C" + pack.seasonLabel + "\u300D" + (pack.reusingExistingFolder ? "\u7EED\u4F20" : "\u6574\u5B63\u6253\u5305\u8F6C\u5B58") + "\u8BF7\u6C42 \u2192 " + (pack.displayFolderPath || pack.recommendedFolderPath) + "\uFF08Ask \u95E8\u7981\uFF09\u3002");
               return;
             }
             const idx = Number(btn.getAttribute("data-idx"));
@@ -27683,7 +29463,7 @@ function renderResultsCardHtml(initialPayload) {
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.0.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.1.0" },
         appCapabilities: {}
       });
 
@@ -27743,8 +29523,20 @@ function createMediaFinderServer(deps = {}) {
     return configured.length > 0 ? configured : [new DemoFixtureProvider()];
   }
   function getActiveConfig() {
-    return deps.config ?? loadConfig();
+    if (!deps.config) return loadConfig();
+    if (!deps.config.dataDir) return deps.config;
+    const fileCfg = readRuntimeFileConfig(deps.config.dataDir);
+    const mergedCid = fileCfg.pan115DefaultCid ?? deps.config.pan115DefaultCid;
+    const mergedConfigured = fileCfg.pan115RootConfigured ?? deps.config.pan115RootConfigured;
+    const mergedLabel = fileCfg.pan115DefaultFolderLabel ?? deps.config.pan115DefaultFolderLabel ?? (mergedCid === "0" ? "/" : void 0);
+    return {
+      ...deps.config,
+      pan115DefaultCid: mergedCid,
+      pan115RootConfigured: mergedConfigured,
+      pan115DefaultFolderLabel: mergedLabel
+    };
   }
+  const seriesFolderStore = new SeriesFolderStore(config2.dataDir);
   const pan115Adapter = new Pan115OfflineAdapter({
     secretStore,
     defaultCid: config2.pan115DefaultCid,
@@ -27796,9 +29588,162 @@ function createMediaFinderServer(deps = {}) {
     }
     return { ok: true, candidate: found };
   }
+  function is115AuthFailureCode(errorCode) {
+    return errorCode === "MISSING_CREDENTIALS" || errorCode === "COOKIE_EXPIRED" || errorCode === "INVALID_COOKIE" || errorCode === PAN115_AUTH_EXPIRED_CODE;
+  }
+  let autoQrInFlight = null;
+  let autoQrInFlightRemote = null;
+  async function maybeAutoStart115QrLogin(requestedRemoteAccess) {
+    const targetRemote = requestedRemoteAccess ?? getActiveConfig().pan115DefaultRemoteAccess;
+    const isFreshActive = (snap) => {
+      if (!snap.active || snap.status !== "waiting" && snap.status !== "scanned") return false;
+      if (snap.remoteAccess !== targetRemote) return false;
+      if (!(snap.publicLoginUrl || snap.loginUrl)) return false;
+      if (snap.expiresAt) {
+        const expMs = Date.parse(snap.expiresAt);
+        if (Number.isFinite(expMs) && expMs <= Date.now()) return false;
+      }
+      return true;
+    };
+    const existing = pan115AuthManager.getStatus();
+    if (isFreshActive(existing)) {
+      return { ok: true, reused: true, snapshot: redactUnknown(existing) };
+    }
+    if (autoQrInFlight && autoQrInFlightRemote === targetRemote) {
+      return autoQrInFlight;
+    }
+    const startPromise = (async () => {
+      try {
+        const again = pan115AuthManager.getStatus();
+        if (isFreshActive(again)) {
+          return { ok: true, reused: true, snapshot: redactUnknown(again) };
+        }
+        const started = await pan115AuthManager.startSession({
+          mode: "cookie",
+          app: "alipaymini",
+          remoteAccess: targetRemote,
+          openBrowser: false
+        });
+        return { ok: true, reused: false, snapshot: redactUnknown(started) };
+      } catch (err) {
+        return { ok: false, error: redactString(err.message) };
+      }
+    })();
+    autoQrInFlight = startPromise;
+    autoQrInFlightRemote = targetRemote;
+    try {
+      return await startPromise;
+    } finally {
+      if (autoQrInFlight === startPromise) {
+        autoQrInFlight = null;
+        autoQrInFlightRemote = null;
+      }
+    }
+  }
+  function build115AuthResponse(safeResult, qrResult) {
+    if (qrResult.ok) {
+      const snap = qrResult.snapshot;
+      const loginUrl = snap.publicLoginUrl ?? snap.loginUrl ?? "";
+      const modeLabel = snap.remoteAccess === "tunnel" ? "\u624B\u673A\u8FDC\u7A0B HTTPS \u4E34\u65F6\u96A7\u9053" : "\u672C\u673A\u4E8C\u7EF4\u7801\u7F51\u9875";
+      const header = qrResult.reused ? `### \u{1F510} 115 \u5C1A\u672A\u6388\u6743\u6216\u4F1A\u8BDD\u5DF2\u8FC7\u671F\uFF08\u5DF2\u590D\u7528\u8FDB\u884C\u4E2D\u7684\u626B\u7801\u94FE\u63A5\uFF09` : `### \u{1F510} 115 \u5C1A\u672A\u6388\u6743\u6216\u4F1A\u8BDD\u5DF2\u8FC7\u671F\uFF08\u5DF2\u81EA\u52A8\u751F\u6210\u626B\u7801\u94FE\u63A5\uFF0C\u672A\u5F39\u51FA\u6D4F\u89C8\u5668\uFF09`;
+      const lines = [
+        header,
+        "",
+        `- **\u539F\u56E0**\uFF1A${safeResult.message}`,
+        `- **\u767B\u5F55\u94FE\u63A5\uFF08${modeLabel}\uFF09**\uFF1A${loginUrl || "(\u751F\u6210\u5931\u8D25\uFF0C\u8BF7\u8C03\u7528 start_115_qr_login)"}`,
+        `- **\u6709\u6548\u671F\u81F3**\uFF1A${snap.expiresAt ?? "5 \u5206\u949F\u5185"}`,
+        "",
+        "\u8BF7\u76F4\u63A5\u70B9\u5F00\u4E0A\u65B9\u94FE\u63A5\u7528 **115 App** \u626B\u7801\u786E\u8BA4\uFF08\u51ED\u8BC1\u5C06\u76F4\u5199\u7CFB\u7EDF\u94A5\u5319\u4E32\uFF0C\u4E0D\u7ECF\u804A\u5929\u8BB0\u5F55\uFF09\uFF1B\u767B\u5F55\u5B8C\u6210\u540E\u76F4\u63A5\u56DE\u590D\u6211\u91CD\u8BD5\u672C\u6B21\u64CD\u4F5C\u5373\u53EF\u3002",
+        "",
+        "```json",
+        JSON.stringify({ ...safeResult, qrLogin: snap }, null, 2),
+        "```"
+      ];
+      return {
+        isError: true,
+        content: [{ type: "text", text: redactString(lines.join("\n")) }],
+        structuredContent: { ...safeResult, qrLogin: snap }
+      };
+    }
+    const fallbackPayload = {
+      ...safeResult,
+      autoQrError: qrResult.error
+    };
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: redactString(
+            `${safeResult.message}
+
+\uFF08\u81EA\u52A8\u751F\u6210 115 \u4E8C\u7EF4\u7801\u94FE\u63A5\u5931\u8D25\uFF1A${qrResult.error}\uFF1B\u53EF\u624B\u52A8\u8C03\u7528 \`start_115_qr_login\`\u3002\uFF09
+
+\`\`\`json
+${JSON.stringify(fallbackPayload, null, 2)}
+\`\`\``
+          )
+        }
+      ],
+      structuredContent: fallbackPayload
+    };
+  }
+  async function maybeRequire115DefaultFolderSetup(explicitCidProvided, requestedRemoteAccess, allowOpenApiBypass = false) {
+    const activeCfg = getActiveConfig();
+    if (explicitCidProvided || !activeCfg.dataDir || activeCfg.pan115RootConfigured) {
+      return null;
+    }
+    if (allowOpenApiBypass) {
+      const hasCookie = await pan115Adapter.hasCookieSession();
+      const hasOpenApi = Boolean(await secretStore.getSecret("PAN115_ACCESS_TOKEN"));
+      if (!hasCookie && hasOpenApi) {
+        return null;
+      }
+    }
+    const listed = await pan115Adapter.listSubfolders("0");
+    if (!listed.ok) {
+      if (is115AuthFailureCode(listed.errorCode)) {
+        const qrResult = await maybeAutoStart115QrLogin(requestedRemoteAccess);
+        return build115AuthResponse(
+          { ok: false, errorCode: listed.errorCode, message: listed.message },
+          qrResult
+        );
+      }
+      return {
+        isError: true,
+        content: [{ type: "text", text: redactString(listed.message) }]
+      };
+    }
+    const rootFolders = listed.folders.slice(0, 20);
+    const payload = {
+      ok: false,
+      needsRootFolderSetup: true,
+      code: "NEEDS_DEFAULT_FOLDER_SETUP",
+      rootFolders,
+      message: "\u9996\u6B21\u8F6C\u5B58\u5230 115 \u524D\uFF0C\u8BF7\u5148\u9009\u62E9\u9ED8\u8BA4\u5B58\u50A8\u6839\u76EE\u5F55\uFF08\u4EC5\u8BE2\u95EE\u4E00\u6B21\uFF0C\u4E4B\u540E\u6240\u6709\u8F6C\u5B58\u5C06\u81EA\u52A8\u843D\u5230\u8BE5\u76EE\u5F55\u4E0B\uFF0C\u4E0D\u518D\u91CD\u590D\u8BE2\u95EE\uFF09\u3002"
+    };
+    const folderLines = rootFolders.map((f) => `- \`${f.name}\` (cid: \`${f.cid}\`)`);
+    const md = [
+      "### \u{1F4C2} \u9996\u6B21\u4F7F\u7528\uFF1A\u8BF7\u9009\u62E9 115 \u9ED8\u8BA4\u5B58\u50A8\u6839\u76EE\u5F55\uFF08\u4EC5\u95EE\u8FD9\u4E00\u6B21\uFF09",
+      "",
+      payload.message,
+      "",
+      ...folderLines.length > 0 ? ["**\u60A8\u5F53\u524D 115 \u6839\u76EE\u5F55\u4E0B\u7684\u6587\u4EF6\u5939\uFF1A**", ...folderLines, ""] : [],
+      "\u8BF7\u901A\u8FC7\u9009\u9879\u9009\u62E9\u5DF2\u6709\u76EE\u5F55\u3001\u65B0\u5EFA\u4E13\u5C5E\u76EE\u5F55\uFF08\u5982 `\u8FFD\u5267` / `\u5F71\u89C6`\uFF09\uFF0C\u6216\u9009\u62E9\u4FDD\u7559\u7F51\u76D8\u6839\u76EE\u5F55\uFF08`cid=0`\uFF09\u3002\u9009\u5B8C\u540E\u5C06\u7ACB\u5373\u4FDD\u5B58\u5E76\u81EA\u52A8\u7EE7\u7EED\u521A\u624D\u7684\u8F6C\u5B58\u3002",
+      "",
+      "```json",
+      JSON.stringify(payload, null, 2),
+      "```"
+    ].join("\n");
+    return {
+      isError: false,
+      content: [{ type: "text", text: redactString(md) }],
+      structuredContent: payload
+    };
+  }
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.0.0"
+    version: "1.1.0"
   });
   server.resource(
     "media-results-card",
@@ -27863,6 +29808,8 @@ function createMediaFinderServer(deps = {}) {
       mediaType: external_exports.enum(["movie", "tv", "anime", "documentary", "niche", "unknown"]).optional(),
       year: external_exports.number().int().min(1900).max(2035).optional(),
       season: external_exports.number().int().min(1).max(99).optional(),
+      episodeFrom: external_exports.number().int().min(1).max(500).optional().describe("Optional starting episode (inclusive) for incremental catch-up."),
+      episodeTo: external_exports.number().int().min(1).max(500).optional().describe("Optional ending episode (inclusive) for incremental catch-up."),
       preferredResolution: external_exports.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: external_exports.array(external_exports.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
       maxResults: external_exports.number().int().min(1).max(30).optional(),
@@ -27872,7 +29819,18 @@ function createMediaFinderServer(deps = {}) {
       try {
         const activeCfg = getActiveConfig();
         const activeAggregator = deps.config || deps.providers ? searchAggregator : new SearchAggregator(metadataService, buildProvidersFromConfig(activeCfg), pan115Inspector);
-        const result = await activeAggregator.search(args);
+        const result = await activeAggregator.search(args, {
+          lookupRememberedFolders: (metadata, intent) => seriesFolderStore.findAllForSeries({
+            externalId: metadata?.externalId,
+            seriesTitle: metadata?.title ?? intent.cleanedTitle,
+            aliases: [
+              intent.cleanedTitle,
+              ...metadata?.originalTitle ? [metadata.originalTitle] : [],
+              ...metadata?.aliases ?? []
+            ]
+          }),
+          defaultRootLabel: activeCfg.pan115DefaultFolderLabel
+        });
         const safeResult = redactUnknown(result);
         lastSearchResult = safeResult;
         const markdown = redactString(formatCliMarkdownResults(safeResult));
@@ -28010,7 +29968,10 @@ function createMediaFinderServer(deps = {}) {
       candidateIndex: external_exports.number().int().min(1).max(50).optional().describe("1-based candidate index (#) from the latest search_media_resources result."),
       candidateId: external_exports.string().min(1).max(32).optional().describe("Candidate ID from the latest search_media_resources result."),
       extractCode: external_exports.string().max(16).optional().describe("Optional 4-character 115 share access code."),
-      targetCid: external_exports.string().optional().describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0).")
+      targetCid: external_exports.string().regex(/^\d+$/, "targetCid must contain digits only").optional().describe("115 destination folder cid (defaults to saved default root or 0)."),
+      episodeFrom: external_exports.number().int().min(1).max(500).optional().describe("Optional starting episode (inclusive) to selectively save only new episodes from a rolling share."),
+      episodeTo: external_exports.number().int().min(1).max(500).optional().describe("Optional ending episode (inclusive) for selective share transfer."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
@@ -28045,12 +30006,25 @@ function createMediaFinderServer(deps = {}) {
             ]
           };
         }
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.targetCid?.trim()),
+          args.remoteAccess,
+          true
+        );
+        if (setupPrompt) return setupPrompt;
+        const activeCfg = getActiveConfig();
         const result = await pan115Adapter.saveShareLink({
           shareUrl,
           extractCode,
-          targetCid: args.targetCid
+          targetCid: args.targetCid ?? activeCfg.pan115DefaultCid,
+          episodeFrom: args.episodeFrom,
+          episodeTo: args.episodeTo
         });
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -28074,14 +30048,311 @@ function createMediaFinderServer(deps = {}) {
     }
   );
   server.tool(
+    "save_115_season_pack",
+    "Ensure/create a single 115 season folder and batch-transfer an organized season pack's share/offline links into that exact same cid. Accepts packId from the latest search_media_resources seasonGroups, candidateIndices, or explicit items. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
+    {
+      packId: external_exports.string().min(1).max(64).optional().describe("Season pack ID (e.g. 'season-01') from the latest search_media_resources seasonGroups."),
+      candidateIndices: external_exports.array(external_exports.number().int().min(1).max(50)).min(1).max(20).optional().describe("Optional explicit 1-based candidate indices from latest search_media_resources result."),
+      items: external_exports.array(
+        external_exports.object({
+          url: external_exports.string().min(1),
+          extractCode: external_exports.string().max(16).optional(),
+          label: external_exports.string().max(200).optional()
+        })
+      ).min(1).max(20).optional().describe("Optional explicit share/offline items (survives worker restarts)."),
+      folderPath: external_exports.string().min(1).max(240).optional().describe("Destination 115 folder path (defaults to pack's recommendedFolderPath, e.g. '/\u4E09\u4F53/Season 01')."),
+      baseCid: external_exports.string().regex(/^\d+$/, "baseCid must contain digits only").optional().describe("Optional parent 115 folder cid (defaults to saved default root or 0)."),
+      existingTargetCid: external_exports.string().regex(/^\d+$/, "existingTargetCid must contain digits only").optional().describe("Optional existing 115 season folder cid to resume into directly without creating duplicates."),
+      episodeFrom: external_exports.number().int().min(1).max(500).optional().describe("Optional starting episode (inclusive) for selective catch-up transfer."),
+      episodeTo: external_exports.number().int().min(1).max(500).optional().describe("Optional ending episode (inclusive) for selective catch-up transfer."),
+      confirmedManualReview: external_exports.boolean().optional().describe("Confirm manual review for any magnet/ed2k items included in the season pack."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
+    },
+    async (args) => {
+      try {
+        let targetFolderPath = args.folderPath?.trim();
+        let targetCidOverride = args.existingTargetCid?.trim();
+        let effectiveEpisodeFrom = args.episodeFrom;
+        let effectiveEpisodeTo = args.episodeTo;
+        let matchedSeasonNumber = lastSearchResult?.intent.season ?? 1;
+        const resolvedItems = [];
+        if (args.items && args.items.length > 0) {
+          for (const item of args.items) {
+            const trimmedUrl = item.url.trim();
+            const normUrl = normalizeUrlForDedup(trimmedUrl);
+            const cachedMatch = lastSearchResult?.candidates.find(
+              (c) => normalizeUrlForDedup(c.url) === normUrl
+            );
+            if (cachedMatch?.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u94FE\u63A5 #${cachedMatch.index} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002`
+                  }
+                ]
+              };
+            }
+            const sourceType = detectSourceType(trimmedUrl);
+            if (sourceType === "baidu" || sourceType === "quark") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u68C0\u6D4B\u5230\u975E 115 \u6E20\u9053\u94FE\u63A5\uFF08\u6765\u6E90\uFF1A${sourceType}\uFF09\uFF0Csave_115_season_pack \u4EC5\u652F\u6301 115 \u5206\u4EAB\u6216\u78C1\u529B/\u7535\u9A74/\u76F4\u94FE\u79BB\u7EBF\u8D44\u6E90\u3002`
+                  }
+                ]
+              };
+            }
+            const risk = assessCandidateRisk(
+              {
+                provider: "manual",
+                title: item.label ?? cachedMatch?.title ?? "",
+                url: trimmedUrl,
+                extractCode: item.extractCode
+              },
+              sourceType
+            );
+            if (risk.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u68C0\u6D4B\u5230\u9AD8\u98CE\u9669\u94FE\u63A5\uFF08${risk.riskReasons.join("\uFF1B")}\uFF09\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cachedMatch?.index,
+              url: trimmedUrl,
+              extractCode: item.extractCode,
+              label: item.label
+            });
+          }
+          if (!targetFolderPath) {
+            const rawFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
+            targetFolderPath = `/${sanitizeFolderSegment(rawFallback || "StarfireSeries", "StarfireSeries")}`;
+          }
+        } else if (args.packId) {
+          const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === args.packId);
+          if (!pack || !lastSearchResult) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `\u672A\u5728\u6700\u8FD1\u68C0\u7D22\u7ED3\u679C\u4E2D\u627E\u5230\u6253\u5305\u65B9\u6848 \`${args.packId}\`\uFF08\u53EF\u80FD\u5DF2\u91CD\u542F\u6216\u672A\u68C0\u7D22\uFF09\u3002\u8BF7\u91CD\u65B0\u8C03\u7528 search_media_resources \u6216\u76F4\u63A5\u4F20\u5165 items\u3002`
+                }
+              ]
+            };
+          }
+          targetFolderPath = targetFolderPath || pack.recommendedFolderPath;
+          targetCidOverride = targetCidOverride || pack.existingTargetCid;
+          effectiveEpisodeFrom = effectiveEpisodeFrom ?? pack.episodeFrom;
+          effectiveEpisodeTo = effectiveEpisodeTo ?? pack.episodeTo;
+          matchedSeasonNumber = pack.seasonNumber;
+          for (const idx of pack.candidateIndices) {
+            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+            if (!cand) continue;
+            if (cand.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u6253\u5305\u65B9\u6848 \`${args.packId}\` \u4E2D\u7684\u5019\u9009 #${idx} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u81EA\u52A8\u6279\u91CF\u8F6C\u5B58\u3002`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cand.index,
+              label: cand.title,
+              url: cand.url,
+              extractCode: cand.extractCode
+            });
+          }
+        } else if (args.candidateIndices && args.candidateIndices.length > 0) {
+          if (!lastSearchResult || lastSearchResult.candidates.length === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u53EF\u7528\u7684\u6700\u8FD1\u68C0\u7D22\u7F13\u5B58\uFF0C\u8BF7\u91CD\u65B0\u8C03\u7528 search_media_resources \u6216\u76F4\u63A5\u4F20\u5165 items\u3002"
+                }
+              ]
+            };
+          }
+          for (const idx of args.candidateIndices) {
+            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+            if (!cand) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: `\u672A\u5728\u6700\u8FD1\u68C0\u7D22\u7ED3\u679C\u4E2D\u627E\u5230\u5019\u9009\u7F16\u53F7 #${idx}\u3002` }]
+              };
+            }
+            if (cand.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  { type: "text", text: `\u5019\u9009 #${idx} \u98CE\u9669\u7B49\u7EA7\u4E3A\u9AD8\uFF0C\u5DF2\u62D2\u7EDD\u6279\u91CF\u8F6C\u5B58\u3002` }
+                ]
+              };
+            }
+            if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u5019\u9009 #${idx} \u6765\u6E90\u4E3A ${cand.sourceType}\uFF0C\u4E0D\u652F\u6301\u8F6C\u5B58\u5230 115 \u76EE\u5F55\u3002`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cand.index,
+              label: cand.title,
+              url: cand.url,
+              extractCode: cand.extractCode
+            });
+          }
+          if (!targetFolderPath) {
+            const rawTitle = lastSearchResult.metadata?.title ?? lastSearchResult.intent.cleanedTitle;
+            targetFolderPath = `/${sanitizeFolderSegment(rawTitle || "StarfireSeries", "StarfireSeries")}`;
+          }
+        }
+        if (resolvedItems.length === 0 || !targetFolderPath) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "\u8BF7\u63D0\u4F9B packId\uFF08\u4F8B\u5982 'season-01'\uFF09\u3001candidateIndices \u6216\u663E\u5F0F items\u3002"
+              }
+            ]
+          };
+        }
+        const activeCfg = getActiveConfig();
+        const meta = lastSearchResult?.metadata;
+        const seriesTitleForMemory = meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? targetFolderPath.split("/").filter(Boolean)[0] ?? "";
+        const seriesAliases = Array.from(
+          new Set(
+            [
+              ...meta?.originalTitle ? [meta.originalTitle] : [],
+              ...meta?.aliases ?? [],
+              ...lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : []
+            ].filter(Boolean)
+          )
+        );
+        const matchedRemembered = seriesTitleForMemory ? seriesFolderStore.find({
+          externalId: meta?.externalId,
+          seriesTitle: seriesTitleForMemory,
+          aliases: seriesAliases,
+          seasonNumber: matchedSeasonNumber
+        }) : void 0;
+        if (!targetCidOverride && matchedRemembered) {
+          targetCidOverride = matchedRemembered.targetCid;
+        }
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.baseCid?.trim() || targetCidOverride),
+          args.remoteAccess
+        );
+        if (setupPrompt) return setupPrompt;
+        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
+        let relativeFolderPath = targetFolderPath;
+        if (effectiveBaseCid === activeCfg.pan115DefaultCid && activeCfg.pan115DefaultCid !== "0" && activeCfg.pan115DefaultFolderLabel) {
+          const cleanRoot = `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`;
+          const cleanTarget = `/${targetFolderPath.trim().replace(/^\/+|\/+$/g, "")}`;
+          if (cleanRoot !== "/" && cleanTarget.startsWith(`${cleanRoot}/`)) {
+            relativeFolderPath = cleanTarget.slice(cleanRoot.length);
+          }
+        }
+        const result = await pan115Adapter.saveSeasonPack({
+          folderPath: relativeFolderPath,
+          baseCid: effectiveBaseCid,
+          targetCidOverride,
+          segmentAliases: [seriesAliases, []],
+          episodeFrom: effectiveEpisodeFrom,
+          episodeTo: effectiveEpisodeTo,
+          items: resolvedItems,
+          confirmedManualReview: args.confirmedManualReview
+        });
+        const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
+        if (safeResult.staleCidForgotten) {
+          seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
+        }
+        if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+          const savedEpisodes = /* @__PURE__ */ new Set();
+          for (const item of safeResult.itemResults) {
+            if (!item.ok) continue;
+            const textSources = [item.label ?? "", ...item.itemNames ?? []];
+            for (const txt of textSources) {
+              if (!txt) continue;
+              const parsedEps = parseSeriesInfo(txt).episodes;
+              for (const ep of parsedEps) {
+                if (effectiveEpisodeFrom === void 0 && effectiveEpisodeTo === void 0 || isEpisodeInTargetRange(ep, effectiveEpisodeFrom, effectiveEpisodeTo)) {
+                  savedEpisodes.add(ep);
+                }
+              }
+            }
+          }
+          const persistedRelPath = safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath ? matchedRemembered.relativeFolderPath : safeResult.folderPath;
+          const persistedDisplayPath = safeResult.reusedExistingCid && matchedRemembered?.folderPath ? matchedRemembered.folderPath : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+          seriesFolderStore.remember({
+            externalId: meta?.externalId,
+            seriesTitle: seriesTitleForMemory,
+            aliases: seriesAliases,
+            seasonNumber: matchedSeasonNumber,
+            baseCid: effectiveBaseCid,
+            targetCid: safeResult.targetCid,
+            folderPath: persistedDisplayPath,
+            relativeFolderPath: persistedRelPath,
+            transferredEpisodes: Array.from(savedEpisodes)
+          });
+        }
+        return {
+          isError: !safeResult.ok,
+          content: [
+            {
+              type: "text",
+              text: redactString(JSON.stringify(safeResult, null, 2))
+            }
+          ],
+          structuredContent: safeResult
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: redactString(`115 season pack transfer error: ${err.message}`)
+            }
+          ]
+        };
+      }
+    }
+  );
+  server.tool(
     "add_115_offline_task",
     "Submit magnet/ed2k/http(s) URLs to 115 offline download (supports Open API and QR-scanned Cookie session). Accepts either explicit urls OR candidateIndex/candidateId from the latest search_media_resources result. Write operation gated by explicit approval.",
     {
       urls: external_exports.array(external_exports.string().min(1)).min(1).max(20).optional().describe("Offline download URIs to submit to 115. Optional if candidateIndex/candidateId is provided."),
       candidateIndex: external_exports.number().int().min(1).max(50).optional().describe("1-based candidate index (#) from the latest search_media_resources result."),
       candidateId: external_exports.string().min(1).max(32).optional().describe("Candidate ID from the latest search_media_resources result."),
-      targetCid: external_exports.string().optional().describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0)."),
-      confirmedManualReview: external_exports.boolean().optional().describe("Confirm that the user visually verified candidate filename/size/risk before submitting.")
+      targetCid: external_exports.string().regex(/^\d+$/, "targetCid must contain digits only").optional().describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0)."),
+      confirmedManualReview: external_exports.boolean().optional().describe("Confirm that the user visually verified candidate filename/size/risk before submitting."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
@@ -28140,12 +30411,23 @@ function createMediaFinderServer(deps = {}) {
             ]
           };
         }
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.targetCid?.trim()),
+          args.remoteAccess,
+          true
+        );
+        if (setupPrompt) return setupPrompt;
+        const activeCfg = getActiveConfig();
         const result = await pan115Adapter.addOfflineTasks({
           urls,
-          targetCid: args.targetCid,
+          targetCid: args.targetCid ?? activeCfg.pan115DefaultCid,
           confirmedManualReview: args.confirmedManualReview
         });
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -28172,12 +30454,17 @@ function createMediaFinderServer(deps = {}) {
     "list_115_offline_tasks",
     "List recent 115 offline download tasks and their download progress.",
     {
-      page: external_exports.number().int().min(1).max(20).optional().describe("Page number (default 1).")
+      page: external_exports.number().int().min(1).max(20).optional().describe("Page number (default 1)."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
         const result = await pan115Adapter.listOfflineTasks(args.page ?? 1);
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -28194,6 +30481,155 @@ function createMediaFinderServer(deps = {}) {
             {
               type: "text",
               text: redactString(`115 task list error: ${err.message}`)
+            }
+          ]
+        };
+      }
+    }
+  );
+  server.tool(
+    "list_115_folders",
+    "List real subfolders inside the user's 115 cloud drive (defaults to root cid=0) and report the saved default root folder. Auto-returns a QR login URL (openBrowser: false) if unauthenticated.",
+    {
+      parentCid: external_exports.string().regex(/^\d+$/, "parentCid must contain digits only").optional().describe("Parent folder cid (defaults to '0')."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL.")
+    },
+    async (args) => {
+      try {
+        const listed = await pan115Adapter.listSubfolders(args.parentCid ?? "0");
+        const safeListed = redactUnknown(listed);
+        if (!safeListed.ok && is115AuthFailureCode(safeListed.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeListed, qrResult);
+        }
+        const activeCfg = getActiveConfig();
+        const payload = {
+          ...safeListed,
+          defaultFolder: {
+            configured: activeCfg.pan115RootConfigured,
+            cid: activeCfg.pan115DefaultCid,
+            label: activeCfg.pan115DefaultFolderLabel ?? "/"
+          }
+        };
+        return {
+          isError: !safeListed.ok,
+          content: [{ type: "text", text: redactString(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: redactString(`115 folder list error: ${err.message}`) }]
+        };
+      }
+    }
+  );
+  server.tool(
+    "set_115_default_folder",
+    "Persist the user's chosen 115 default root folder (existing cid OR create a dedicated folder name) in non-secret config.json so future transfers land there silently without re-asking.",
+    {
+      cid: external_exports.string().regex(/^\d+$/, "cid must contain digits only").optional().describe("Existing 115 folder cid to use as default root ('0' for drive root)."),
+      folderLabel: external_exports.string().max(120).optional().describe("Human-readable label for the selected folder (e.g. '/\u8FFD\u5267' or '/\u7535\u5F71')."),
+      createFolderName: external_exports.string().min(1).max(80).optional().describe("Optional new folder name to create/reuse under parentCid and set as default root."),
+      parentCid: external_exports.string().regex(/^\d+$/, "parentCid must contain digits only").optional().describe("Parent folder cid when creating createFolderName (default '0')."),
+      remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired when creating a folder, choose 'local' or 'tunnel' for auto-QR.")
+    },
+    async (args) => {
+      try {
+        const activeCfg = getActiveConfig();
+        if (!activeCfg.dataDir) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "\u5F53\u524D\u672A\u914D\u7F6E\u6570\u636E\u76EE\u5F55\uFF08PLUGIN_DATA / STARFIRE_DATA_DIR\uFF09\uFF0C\u65E0\u6CD5\u6301\u4E45\u5316\u9ED8\u8BA4 115 \u76EE\u5F55\u504F\u597D\u3002"
+              }
+            ]
+          };
+        }
+        let targetCid = args.cid?.trim();
+        let label = args.folderLabel?.trim();
+        if (label && redactString(label) !== label) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "\u62D2\u7EDD\u4FDD\u5B58\uFF1AfolderLabel \u5305\u542B\u7591\u4F3C\u654F\u611F\u51ED\u8BC1\u4FE1\u606F\u3002" }]
+          };
+        }
+        if (args.createFolderName !== void 0) {
+          const rawName = args.createFolderName.trim();
+          if (rawName.includes("/") || rawName.includes("\\")) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "createFolderName \u4EC5\u652F\u6301\u5355\u4E2A\u6587\u4EF6\u5939\u540D\u79F0\uFF0C\u4E0D\u5141\u8BB8\u5305\u542B `/` \u6216 `\\`\u3002" }]
+            };
+          }
+          if (redactString(rawName) !== rawName) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "\u62D2\u7EDD\u521B\u5EFA\uFF1AcreateFolderName \u5305\u542B\u7591\u4F3C\u654F\u611F\u51ED\u8BC1\u4FE1\u606F\u3002" }]
+            };
+          }
+          const safeFolderName = sanitize115FolderName(rawName);
+          if (!safeFolderName) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: `\u65E0\u6548\u7684\u6587\u4EF6\u5939\u540D\u79F0\uFF1A${rawName}` }]
+            };
+          }
+          const ensured = await pan115Adapter.ensureFolderPath(
+            safeFolderName,
+            args.parentCid ?? "0"
+          );
+          const safeEnsured = redactUnknown(ensured);
+          if (!safeEnsured.ok) {
+            if (is115AuthFailureCode(safeEnsured.errorCode)) {
+              const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+              return build115AuthResponse(safeEnsured, qrResult);
+            }
+            return {
+              isError: true,
+              content: [{ type: "text", text: redactString(safeEnsured.message) }]
+            };
+          }
+          targetCid = safeEnsured.targetCid;
+          label = label || safeEnsured.normalizedPath;
+        }
+        if (!targetCid || !/^\d+$/.test(targetCid)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "\u8BF7\u63D0\u4F9B\u6709\u6548\u7684\u6570\u5B57\u76EE\u5F55 cid\uFF0C\u6216\u63D0\u4F9B createFolderName \u521B\u5EFA\u65B0\u76EE\u5F55\u3002"
+              }
+            ]
+          };
+        }
+        const finalLabel = label || (targetCid === "0" ? "/" : `cid:${targetCid}`);
+        updateRuntimeFileConfig(activeCfg.dataDir, {
+          pan115RootConfigured: true,
+          pan115DefaultCid: targetCid,
+          pan115DefaultFolderLabel: finalLabel
+        });
+        const payload = {
+          ok: true,
+          pan115RootConfigured: true,
+          pan115DefaultCid: targetCid,
+          pan115DefaultFolderLabel: finalLabel,
+          message: `\u5DF2\u6C38\u4E45\u4FDD\u5B58 115 \u9ED8\u8BA4\u5B58\u50A8\u6839\u76EE\u5F55\uFF1A${finalLabel} (cid=${targetCid})\u3002\u540E\u7EED\u8F6C\u5B58\u5C06\u76F4\u63A5\u5B58\u5165\u8BE5\u76EE\u5F55\uFF0C\u4E0D\u518D\u91CD\u590D\u8BE2\u95EE\u3002`
+        };
+        return {
+          content: [{ type: "text", text: redactString(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: redactString(`Failed to save 115 default folder: ${err.message}`)
             }
           ]
         };
@@ -28311,6 +30747,11 @@ ${JSON.stringify(safeResult, null, 2)}
           cookieConfigured: secretStatus.PAN115_COOKIE.configured,
           openApiConfigured: secretStatus.PAN115_ACCESS_TOKEN.configured,
           qrLoginSession: pan115AuthManager.getStatus().status
+        },
+        pan115Storage: {
+          rootConfigured: activeCfg.pan115RootConfigured,
+          defaultCid: activeCfg.pan115DefaultCid,
+          defaultFolderLabel: activeCfg.pan115DefaultFolderLabel ?? "/"
         }
       };
       return {
@@ -28330,6 +30771,7 @@ ${JSON.stringify(safeResult, null, 2)}
     pan115Adapter,
     pan115AuthManager,
     baiduAdapter,
+    seriesFolderStore,
     secretStore,
     config: config2
   };

@@ -1,0 +1,26 @@
+{
+  "pluginName": "starfire-media-finder",
+  "pluginDir": "plugins/starfire-media-finder",
+  "sandboxName": "starfire-dev-sandbox",
+  "sandboxEnvVar": "STARFIRE_DEV_SANDBOX",
+  "mcpServerKey": "api",
+  "mcpTargetScript": "scripts/mcp-server.mjs",
+  "buildCommand": "scripts/build-plugin.mjs",
+  "esbuildTargets": [
+    {
+      "label": "mcp-server.mjs",
+      "entry": "src/index.ts",
+      "outfile": "plugins/starfire-media-finder/scripts/mcp-server.mjs"
+    },
+    {
+      "label": "secrets-cli.mjs",
+      "entry": "src/cli/secrets.ts",
+      "outfile": "plugins/starfire-media-finder/scripts/secrets-cli.mjs"
+    }
+  ],
+  "watchAssetDirs": [".", "skills/media-find", "rules", "scripts"],
+  "mcpEnv": {
+    "STARFIRE_ENABLE_NICHE_PROVIDER": "false"
+  },
+  "dataDirEnvVar": "STARFIRE_DATA_DIR"
+}

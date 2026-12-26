@@ -2075,7 +2075,21 @@ export class Pan115QrAuthManager {
 
   getStatus(): Pan115QrStatusSnapshot {
     if (this.activeSession && !this.activeSession.closed) {
-      return this.snapshotOf(this.activeSession, false);
+      if (Date.now() < this.activeSession.expiresAtMs) {
+        return this.snapshotOf(this.activeSession, false);
+      }
+      const timedOutStatus: Pan115QrSessionStatus =
+        this.activeSession.status === "waiting" || this.activeSession.status === "scanned"
+          ? "expired"
+          : this.activeSession.status;
+      return {
+        ...this.snapshotOf(this.activeSession, false),
+        active: false,
+        status: timedOutStatus,
+        loginUrl: undefined,
+        localLoginUrl: undefined,
+        publicLoginUrl: undefined
+      };
     }
     return {
       ...this.lastSnapshot,

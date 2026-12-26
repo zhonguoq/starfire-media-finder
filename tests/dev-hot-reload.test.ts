@@ -6,6 +6,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it } from "vitest";
+import { loadHotReloadConfig } from "../kits/evidence-dev-kit/scripts/hot-reload-config.mjs";
+import { prepareHotReloadSandbox } from "../kits/evidence-dev-kit/scripts/hot-reload-sandbox.mjs";
 import { prepareDevSandbox } from "../scripts/dev-sandbox.mjs";
 
 const ROOT = process.cwd();
@@ -249,5 +251,214 @@ describe("REQ-10: Zero-Restart Developer Mode (Hot-Reloading Stdio Proxy & Dev S
     });
     expect(searchOut).toContain("沙丘2");
     expect(searchOut).toContain("| # | 来源 | 资源标题 |");
+  });
+
+  it("REQ-14: generalizes hot-reload sandbox to a synthetic third-party plugin repo, preserves extra mcpServers, and blocks path traversal", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "third-party-plugin-repo-"));
+    const sandboxDir = mkdtempSync(join(tmpdir(), "third-party-sandbox-"));
+    try {
+      const pluginDir = join(repo, "plugins/acme-helper");
+      mkdirSync(join(pluginDir, "scripts"), { recursive: true });
+      writeFileSync(
+        join(pluginDir, "plugin.json"),
+        JSON.stringify({ name: "acme-helper", version: "0.1.0", description: "Synthetic test plugin" }),
+        "utf8"
+      );
+      writeFileSync(
+        join(pluginDir, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: {
+            primary: {
+              command: "node",
+              args: ["scripts/mcp-server.mjs"],
+              env: { EXISTING_NON_SECRET: "keep-me" }
+            },
+            secondary: { command: "node", args: ["scripts/extra.mjs"] }
+          }
+        }),
+        "utf8"
+      );
+      writeFileSync(join(pluginDir, "scripts/mcp-server.mjs"), "// noop\n", "utf8");
+      writeFileSync(
+        join(repo, "dev-hot-reload.json"),
+        JSON.stringify({
+          pluginName: "acme-helper",
+          pluginDir: "plugins/acme-helper",
+          mcpServerKey: "primary",
+          mcpTargetScript: "scripts/mcp-server.mjs",
+          mcpEnv: { ACME_MODE: "dev" },
+          dataDirEnvVar: "ACME_DATA_DIR"
+        }),
+        "utf8"
+      );
+
+      const info = prepareHotReloadSandbox({ repoRoot: repo, sandboxRoot: sandboxDir });
+      expect(info.pluginName).toBe("acme-helper");
+      expect(existsSync(join(info.consumerWorkspace, ".git/HEAD"))).toBe(true);
+      expect(lstatSync(join(info.pluginDir, "scripts/dev-mcp-proxy.mjs")).isSymbolicLink()).toBe(false);
+
+      const mcpCfg = JSON.parse(readFileSync(join(info.pluginDir, "mcp_config.json"), "utf8")) as {
+        mcpServers: Record<string, { args: string[]; env?: Record<string, string> }>;
+      };
+      expect(mcpCfg.mcpServers.primary?.args).toContain("${PLUGIN_ROOT}/scripts/dev-mcp-proxy.mjs");
+      expect(mcpCfg.mcpServers.primary?.env?.EXISTING_NON_SECRET).toBe("keep-me");
+      expect(mcpCfg.mcpServers.primary?.env?.ACME_MODE).toBe("dev");
+      expect(mcpCfg.mcpServers.primary?.env?.ACME_DATA_DIR).toBe(info.pluginDataDir);
+      expect(mcpCfg.mcpServers.secondary?.args).toEqual(["scripts/extra.mjs"]);
+
+      // Path traversal, pluginDir=".", prototype pollution key, configPath escape, and symlink escape must all be rejected
+      writeFileSync(
+        join(repo, "dev-hot-reload.json"),
+        JSON.stringify({
+          pluginName: "acme-helper",
+          pluginDir: "../escape",
+          mcpTargetScript: "scripts/mcp-server.mjs"
+        }),
+        "utf8"
+      );
+      expect(() => loadHotReloadConfig(repo)).toThrow(/escapes repo root/);
+
+      writeFileSync(
+        join(repo, "dev-hot-reload.json"),
+        JSON.stringify({
+          pluginName: "acme-helper",
+          pluginDir: ".",
+          mcpTargetScript: "scripts/mcp-server.mjs"
+        }),
+        "utf8"
+      );
+      expect(() => loadHotReloadConfig(repo)).toThrow(/dedicated subdirectory/);
+
+      writeFileSync(
+        join(repo, "dev-hot-reload.json"),
+        JSON.stringify({
+          pluginName: "acme-helper",
+          pluginDir: "plugins/acme-helper",
+          mcpServerKey: "__proto__",
+          mcpTargetScript: "scripts/mcp-server.mjs"
+        }),
+        "utf8"
+      );
+      expect(() => loadHotReloadConfig(repo)).toThrow(/disallowed "mcpServerKey"/);
+
+      expect(() => loadHotReloadConfig(repo, "../outside.json")).toThrow(/escapes repo root/);
+
+      const outsideDir = mkdtempSync(join(tmpdir(), "outside-symlink-target-"));
+      try {
+        writeFileSync(join(outsideDir, "secret.txt"), "nope", "utf8");
+        symlinkSync(outsideDir, join(pluginDir, "linked-outside"));
+        writeFileSync(
+          join(repo, "dev-hot-reload.json"),
+          JSON.stringify({
+            pluginName: "acme-helper",
+            pluginDir: "plugins/acme-helper",
+            mcpTargetScript: "scripts/mcp-server.mjs",
+            watchAssetDirs: ["linked-outside"]
+          }),
+          "utf8"
+        );
+        expect(() => loadHotReloadConfig(repo)).toThrow(/symlink outside repo root/);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+
+      // Dynamic esbuild resolution & non-primary target rebuild must NOT trigger spurious sandbox wipe
+      const watchScript = resolve(ROOT, "kits/evidence-dev-kit/scripts/hot-reload-watch.mjs");
+      const fakeEsbuildDir = join(repo, "node_modules/esbuild");
+      mkdirSync(fakeEsbuildDir, { recursive: true });
+      mkdirSync(join(repo, "src"), { recursive: true });
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "acme", type: "module" }), "utf8");
+      writeFileSync(join(repo, "src/index.ts"), "export const a = 1;\n", "utf8");
+      writeFileSync(join(repo, "src/cli.ts"), "export const b = 2;\n", "utf8");
+      writeFileSync(
+        join(fakeEsbuildDir, "index.js"),
+        `const fs = require("node:fs");
+module.exports.context = async (opts) => {
+  const plugins = opts.plugins || [];
+  return {
+    watch: async () => {
+      fs.writeFileSync(opts.outfile, "// built " + Date.now() + "\\n");
+      for (const p of plugins) {
+        let onEndCb;
+        p.setup({ onStart: () => {}, onEnd: (cb) => { onEndCb = cb; } });
+        if (onEndCb) onEndCb({ errors: [] });
+      }
+    },
+    dispose: async () => {}
+  };
+};`,
+        "utf8"
+      );
+      rmSync(join(pluginDir, "linked-outside"), { force: true });
+      writeFileSync(
+        join(repo, "dev-hot-reload.json"),
+        JSON.stringify({
+          pluginName: "acme-helper",
+          pluginDir: "plugins/acme-helper",
+          mcpServerKey: "primary",
+          mcpTargetScript: "scripts/mcp-server.mjs",
+          esbuildTargets: [
+            { label: "mcp-server.mjs", entry: "src/index.ts", outfile: "plugins/acme-helper/scripts/mcp-server.mjs" },
+            { label: "secrets-cli.mjs", entry: "src/cli.ts", outfile: "plugins/acme-helper/scripts/secrets-cli.mjs" }
+          ],
+          watchAssetDirs: ["scripts"]
+        }),
+        "utf8"
+      );
+
+      // Run watcher until both targets report rebuild (event-driven, 5s timeout guard) + 150ms settle
+      const watcherOut = await new Promise<string>((resolveOut, rejectOut) => {
+        import("node:child_process").then(({ spawn }) => {
+          const child = spawn(
+            process.execPath,
+            [watchScript, "--repo", repo, "--sandbox-dir", sandboxDir],
+            { stdio: ["ignore", "pipe", "pipe"] }
+          );
+          let buf = "";
+          let finished = false;
+          let settleTimer: ReturnType<typeof setTimeout> | null = null;
+          const finish = (err?: Error) => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(hardTimer);
+            if (settleTimer) clearTimeout(settleTimer);
+            child.kill("SIGTERM");
+            child.once("exit", () => (err ? rejectOut(err) : resolveOut(buf)));
+          };
+          const hardTimer = setTimeout(() => {
+            finish(new Error(`Timed out waiting for hot-reload-watch rebuilds. Output:\n${buf}`));
+          }, 5000);
+          const checkReady = () => {
+            if (
+              !settleTimer &&
+              buf.includes("Rebuilt mcp-server.mjs") &&
+              buf.includes("Rebuilt secrets-cli.mjs")
+            ) {
+              settleTimer = setTimeout(() => finish(), 150);
+            }
+          };
+          child.stdout.on("data", (d) => {
+            buf += d.toString("utf8");
+            checkReady();
+          });
+          child.stderr.on("data", (d) => {
+            buf += d.toString("utf8");
+          });
+          child.on("error", (err) => finish(err));
+        });
+      });
+      expect(watcherOut).toContain("Rebuilt mcp-server.mjs");
+      expect(watcherOut).toContain("Rebuilt secrets-cli.mjs");
+      expect(watcherOut).not.toContain("Synced scripts/secrets-cli.mjs");
+      const status = JSON.parse(readFileSync(join(sandboxDir, ".dev-build-status.json"), "utf8")) as {
+        ok: boolean;
+        buildId: number;
+      };
+      expect(status.ok).toBe(true);
+      expect(status.buildId).toBe(2);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(sandboxDir, { recursive: true, force: true });
+    }
   });
 });

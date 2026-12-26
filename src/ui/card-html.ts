@@ -54,6 +54,35 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
     return lines.join("\n");
   }
 
+  if (result.seasonGroups && result.seasonGroups.length > 0) {
+    lines.push("\n#### 📺 按季整理与一键打包方案（统一转存至同一 115 目录）\n");
+    lines.push("| 季别 | 集数覆盖 | 拼装链接 | 目标 115 目录 | `packId` |");
+    lines.push("| :--- | :--- | :---: | :--- | :--- |");
+    for (const pack of result.seasonGroups) {
+      const idxList = pack.candidateIndices.map((i) => `#${i}`).join(" + ");
+      const modeTag =
+        pack.packMode === "complete_pack"
+          ? "整季"
+          : pack.packMode === "assembled_scattered"
+            ? `拼装${pack.candidateIndices.length}条`
+            : pack.packMode === "multi_season_bundle"
+              ? "多季"
+              : "单条";
+      const displayPath = pack.displayFolderPath || pack.recommendedFolderPath;
+      const reuseBadge = pack.reusingExistingFolder ? " (续传)" : "";
+      lines.push(
+        `| ${escapeMarkdownCell(pack.seasonLabel)} | ${escapeMarkdownCell(pack.coverageLabel)} | ${escapeMarkdownCell(`${modeTag} (${idxList})`)} | \`${escapeMarkdownCell(displayPath)}\`${reuseBadge} | \`${pack.packId}\` |`
+      );
+    }
+    const packNotes = result.seasonGroups.flatMap((g) =>
+      g.notes.map((n) => `- **${g.seasonLabel}**: ${n}`)
+    );
+    if (packNotes.length > 0) {
+      lines.push("");
+      lines.push(...packNotes);
+    }
+  }
+
   lines.push(
     `\n共聚合 **${result.totalRawCount}** 条原始结果，去重过滤后保留 **${result.candidates.length}** 条高信度候选：\n`
   );
@@ -351,6 +380,81 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
       border: 1px solid var(--border);
       color: var(--text);
     }
+    .season-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .section-title {
+      margin: 2px 0 0 0;
+      font-size: 13px;
+      font-weight: 700;
+      color: #cbd5e1;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .season-card {
+      background: linear-gradient(135deg, rgba(30, 58, 138, 0.35), rgba(15, 23, 42, 0.92));
+      border: 1px solid #2563eb;
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    .season-main { flex: 1; min-width: 0; }
+    .season-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .season-name {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .season-mode {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      border: 1px solid rgba(56, 189, 248, 0.4);
+    }
+    .season-meta {
+      font-size: 12px;
+      color: #cbd5e1;
+      overflow-wrap: anywhere;
+    }
+    .season-folder {
+      display: inline-block;
+      margin-top: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: #93c5fd;
+      overflow-wrap: anywhere;
+    }
+    .season-warn {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #fde68a;
+      overflow-wrap: anywhere;
+    }
+    .btn-season {
+      background: linear-gradient(135deg, #2563eb, #0284c7);
+      padding: 10px 14px;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
     .status-toast {
       background: #0b1220;
       border: 1px solid var(--border);
@@ -375,8 +479,10 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
       .header-card { flex-direction: column; align-items: flex-start; }
       .poster { width: 64px; height: 92px; }
       .item-card { flex-direction: column; align-items: stretch; }
+      .season-card { flex-direction: column; align-items: stretch; }
       .item-actions { flex-direction: row; flex-wrap: wrap; }
       .btn { flex: 1 1 120px; min-width: 0; white-space: normal; text-align: center; }
+      .btn-season { flex: none; width: 100%; }
     }
   </style>
 </head>
@@ -441,6 +547,67 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];
+        const seasonGroups = Array.isArray(data.seasonGroups) ? data.seasonGroups : [];
+        let seasonsHtml = '';
+        if (seasonGroups.length > 0) {
+          seasonsHtml =
+            '<section class="season-section">' +
+              '<h2 class="section-title">📺 按季整理与一键打包（统一存入同一 115 目录）</h2>' +
+              seasonGroups.map(function (g) {
+                const indices = Array.isArray(g.candidateIndices) ? g.candidateIndices : [];
+                const modeLabel = g.packMode === "complete_pack"
+                  ? "整季单链"
+                  : (g.packMode === "assembled_scattered"
+                    ? "零散拼装 · " + indices.length + " 条链接"
+                    : (g.packMode === "multi_season_bundle" ? "多季合集" : "单条候选"));
+                const idxBadges = indices.map(function (i) { return "#" + i; }).join(" + ");
+                const shareCnt = Number(g.shareLinkCount || 0);
+                const offCnt = Number(g.offlineLinkCount || 0);
+                const channelParts = [];
+                if (shareCnt > 0) channelParts.push(shareCnt + " 条 115 分享");
+                if (offCnt > 0) channelParts.push(offCnt + " 条离线任务（需核对）");
+                const channelSummary = channelParts.length ? " · " + channelParts.join(" / ") : "";
+                const displayPath = g.displayFolderPath || g.recommendedFolderPath;
+                const reuseTag = g.reusingExistingFolder
+                  ? '<span class="season-mode" style="background:rgba(16,185,129,0.18);color:#6ee7b7;border-color:rgba(16,185,129,0.45);">续传至已有目录</span>'
+                  : '';
+                const epTag = (g.episodeFrom != null || g.episodeTo != null)
+                  ? '<span class="tag-chip">增量 ' + escapeHtml(
+                      g.episodeFrom != null && g.episodeTo != null
+                        ? "E" + String(g.episodeFrom).padStart(2, "0") + "-E" + String(g.episodeTo).padStart(2, "0")
+                        : (g.episodeFrom != null ? "E" + String(g.episodeFrom).padStart(2, "0") + " 起" : "至 E" + String(g.episodeTo).padStart(2, "0"))
+                    ) + '</span>'
+                  : '';
+                const offlineWarn = offCnt > 0
+                  ? '<div class="season-warn">⚠ 包含离线链接，请在审批弹窗中人工核对文件名、体积与风险后再确认。</div>'
+                  : '';
+                const warnHtml = Array.isArray(g.notes) && g.notes.length
+                  ? '<div class="season-warn">ℹ ' + escapeHtml(g.notes.join("；")) + '</div>'
+                  : '';
+                return (
+                  '<article class="season-card">' +
+                    '<div class="season-main">' +
+                      '<div class="season-title-row">' +
+                        '<span class="season-name">' + escapeHtml(g.seasonLabel) + '</span>' +
+                        '<span class="season-mode">' + escapeHtml(modeLabel) + '</span>' +
+                        reuseTag +
+                        epTag +
+                        '<span class="tag-chip">' + escapeHtml(g.coverageLabel) + '</span>' +
+                      '</div>' +
+                      '<div class="season-meta">包含候选：' + escapeHtml(idxBadges) + escapeHtml(channelSummary) + ' · 目标目录：</div>' +
+                      '<code class="season-folder">' + escapeHtml(displayPath) + '</code>' +
+                      offlineWarn +
+                      warnHtml +
+                    '</div>' +
+                    '<button class="btn btn-season" data-action="pan115-season-pack" data-pack-id="' + escapeHtml(g.packId) + '">' +
+                      (g.reusingExistingFolder ? '一键续传至原目录' : '一键转存整季至同目录') +
+                    '</button>' +
+                  '</article>'
+                );
+              }).join("") +
+            '</section>';
+        }
+
         let listHtml = '';
 
         if (items.length === 0) {
@@ -505,6 +672,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
           metaWarnBanner +
           demoBanner +
           '<div id="status-toast" class="status-toast"></div>' +
+          seasonsHtml +
           listHtml;
 
         root.querySelectorAll("button[data-action]").forEach(function (btn) {
@@ -516,6 +684,40 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
                 navigator.clipboard.writeText(txt).catch(function () {});
               }
               showStatus("已复制资源链接与提取码，可在网盘客户端直接粘贴。");
+              return;
+            }
+            if (action === "pan115-season-pack") {
+              const packId = btn.getAttribute("data-pack-id") || "";
+              const pack = seasonGroups.find(function (g) { return g.packId === packId; });
+              if (!pack) return;
+              const expectedIndices = Array.isArray(pack.candidateIndices) ? pack.candidateIndices : [];
+              const explicitItems = expectedIndices
+                .map(function (i) { return items.find(function (x) { return x.index === i; }); })
+                .filter(Boolean)
+                .map(function (c) {
+                  return {
+                    url: c.url,
+                    extractCode: c.extractCode,
+                    label: c.title
+                  };
+                });
+              if (explicitItems.length === 0 || explicitItems.length !== expectedIndices.length) {
+                showStatus("⚠ 打包方案引用已失效或缺少候选链接，请重新执行检索后再试。");
+                return;
+              }
+              const argsPayload = {
+                packId: pack.packId,
+                folderPath: pack.recommendedFolderPath,
+                items: explicitItems
+              };
+              if (pack.existingTargetCid) argsPayload.existingTargetCid = pack.existingTargetCid;
+              if (pack.episodeFrom != null) argsPayload.episodeFrom = pack.episodeFrom;
+              if (pack.episodeTo != null) argsPayload.episodeTo = pack.episodeTo;
+              sendMcpAppRequest("tools/call", {
+                name: "save_115_season_pack",
+                arguments: argsPayload
+              });
+              showStatus("已向 Antigravity 发起「" + pack.seasonLabel + "」" + (pack.reusingExistingFolder ? "续传" : "整季打包转存") + "请求 → " + (pack.displayFolderPath || pack.recommendedFolderPath) + "（Ask 门禁）。");
               return;
             }
             const idx = Number(btn.getAttribute("data-idx"));
@@ -562,7 +764,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.0.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.1.0" },
         appCapabilities: {}
       });
 

@@ -10,6 +10,7 @@ import type {
   Pan115ShareSaveRequest,
   Pan115ShareSaveResult
 } from "../types.js";
+import { isEpisodeInTargetRange, parseSeriesInfo } from "../search/series.js";
 import { safeDecodeURIComponent } from "../utils/http.js";
 
 export const PAN115_AUTH_EXPIRED_CODE = "40140116";
@@ -31,8 +32,75 @@ export interface Pan115ShareInspectResult {
   totalSizeBytes?: number;
   fileCount?: number;
   fileNames?: string[];
+  fileListTruncated?: boolean;
   errorCode?: string;
   reason?: string;
+}
+
+export interface Pan115FolderEntry {
+  cid: string;
+  name: string;
+}
+
+export interface Pan115FolderEnsureResult {
+  ok: boolean;
+  targetCid: string;
+  normalizedPath: string;
+  createdSegments: string[];
+  reusedSegments: string[];
+  errorCode?: string;
+  message: string;
+  reauthGuidance?: string;
+}
+
+export interface Pan115SeasonPackItemInput {
+  label?: string;
+  candidateIndex?: number;
+  url: string;
+  extractCode?: string;
+}
+
+export interface Pan115SeasonPackItemResult {
+  candidateIndex?: number;
+  label?: string;
+  kind: "share" | "offline" | "invalid";
+  ok: boolean;
+  receivedCount: number;
+  skippedCount?: number;
+  skippedNoMatch?: boolean;
+  filteredByEpisodeRange?: boolean;
+  itemNames?: string[];
+  errorCode?: string;
+  message: string;
+}
+
+export interface Pan115SeasonPackSaveRequest {
+  folderPath: string;
+  baseCid?: string;
+  targetCidOverride?: string;
+  segmentAliases?: string[][];
+  episodeFrom?: number;
+  episodeTo?: number;
+  items: Pan115SeasonPackItemInput[];
+  confirmedManualReview?: boolean;
+}
+
+export interface Pan115SeasonPackSaveResult {
+  ok: boolean;
+  partialSuccess: boolean;
+  channel: "115";
+  targetCid: string;
+  folderPath: string;
+  reusedExistingCid?: boolean;
+  staleCidForgotten?: string;
+  createdSegments: string[];
+  reusedSegments: string[];
+  succeededCount: number;
+  failedCount: number;
+  itemResults: Pan115SeasonPackItemResult[];
+  errorCode?: string;
+  message: string;
+  reauthGuidance?: string;
 }
 
 export interface Pan115AdapterOptions {
@@ -115,6 +183,51 @@ interface Pan115ShareReceiveResponse {
   errno?: number | string;
   error?: string;
   message?: string;
+}
+
+interface Pan115FilesListResponse {
+  state?: boolean | number;
+  errno?: number | string;
+  errNo?: number | string;
+  code?: number | string;
+  error?: string;
+  error_msg?: string;
+  message?: string;
+  count?: number;
+  data?: Array<{
+    fid?: string | number;
+    cid?: string | number;
+    n?: string;
+  }>;
+}
+
+interface Pan115FileAddResponse {
+  state?: boolean | number;
+  errno?: number | string;
+  errNo?: number | string;
+  code?: number | string;
+  error?: string;
+  error_msg?: string;
+  message?: string;
+  cid?: string | number;
+  file_id?: string | number;
+}
+
+export function sanitize115FolderName(raw: string): string {
+  const withoutControls = Array.from(raw, (ch) => (ch.charCodeAt(0) < 32 ? " " : ch)).join("");
+  const cleaned = withoutControls
+    .replace(/[/\\:*?"<>|]/g, " ")
+    .replace(/\.\.+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim()
+    .slice(0, 100)
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "";
+  }
+  return cleaned;
 }
 
 interface Pan115TaskListResponse {
@@ -807,7 +920,8 @@ export class Pan115OfflineAdapter {
         shareTitle,
         totalSizeBytes,
         fileCount: typeof payload.data?.count === "number" ? payload.data.count : list.length,
-        fileNames
+        fileNames,
+        fileListTruncated: isTruncated
       };
     } catch {
       // Fail-open on network/timeout errors so transient issues never discard valid candidates
@@ -839,6 +953,109 @@ export class Pan115OfflineAdapter {
     return out;
   }
 
+  private async fetchShareSnapAllPages(
+    shareCode: string,
+    receiveCode: string,
+    snapCid: string,
+    cookie: string
+  ): Promise<
+    | {
+        ok: true;
+        items: Pan115ShareSnapItem[];
+        shareTitle?: string;
+        reportedTotalCount: number;
+      }
+    | {
+        ok: false;
+        errorCode: string;
+        message: string;
+        reauthGuidance?: string;
+      }
+  > {
+    const collectedItems: Pan115ShareSnapItem[] = [];
+    let shareTitle: string | undefined;
+    let reportedTotalCount = 0;
+
+    for (let pageIndex = 0; pageIndex < SHARE_SNAP_MAX_PAGES; pageIndex += 1) {
+      const offset = pageIndex * SHARE_SNAP_PAGE_LIMIT;
+      const snapUrl = new URL(`${this.webApiBaseUrl}/share/snap`);
+      snapUrl.searchParams.set("share_code", shareCode);
+      snapUrl.searchParams.set("receive_code", receiveCode);
+      snapUrl.searchParams.set("offset", String(offset));
+      snapUrl.searchParams.set("limit", String(SHARE_SNAP_PAGE_LIMIT));
+      snapUrl.searchParams.set("cid", snapCid);
+
+      assertSafeOutboundUrl(snapUrl.toString(), {
+        allowedHostSuffixes: ["webapi.115.com", "115.com"]
+      });
+
+      const snapRes = await this.fetchImpl(snapUrl.toString(), {
+        method: "GET",
+        headers: {
+          Cookie: cookie,
+          "User-Agent": DEFAULT_WEB_USER_AGENT,
+          Referer: "https://115.com/",
+          Accept: "application/json"
+        }
+      });
+
+      const snapParsed = await parseJsonBody<Pan115ShareSnapResponse>(snapRes);
+      if (!snapParsed.ok || !snapParsed.data) {
+        const expired = looksLikeCookieAuthExpired(
+          String(snapRes.status),
+          snapParsed.rawPreview,
+          snapRes.status
+        );
+        return {
+          ok: false,
+          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+          message: `读取 115 分享列表返回非 JSON 响应（HTTP ${snapRes.status}），登录会话可能已失效。`,
+          reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+        };
+      }
+
+      const snapPayload = snapParsed.data;
+      const snapCode = String(snapPayload.errno ?? (snapRes.ok ? "" : snapRes.status));
+      const snapMsg = snapPayload.error ?? `HTTP ${snapRes.status}`;
+
+      if (looksLikeCookieAuthExpired(snapCode, snapMsg, snapRes.status)) {
+        return {
+          ok: false,
+          errorCode: "COOKIE_EXPIRED",
+          message: `115 扫码会话已失效（code=${snapCode}）：${snapMsg}`,
+          reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+        };
+      }
+
+      if (!snapRes.ok || !isPositiveState(snapPayload.state)) {
+        return {
+          ok: false,
+          errorCode: snapCode || "SHARE_SNAP_FAILED",
+          message: `读取 115 分享内容失败（code=${snapCode || "unknown"}）：${snapMsg}（请确认链接未失效且访问码正确）。`
+        };
+      }
+
+      if (!shareTitle && snapPayload.data?.shareinfo?.share_title?.trim()) {
+        shareTitle = snapPayload.data.shareinfo.share_title.trim();
+      }
+      if (typeof snapPayload.data?.count === "number") {
+        reportedTotalCount = snapPayload.data.count;
+      }
+
+      const pageItems = snapPayload.data?.list ?? [];
+      collectedItems.push(...pageItems);
+
+      if (
+        pageItems.length < SHARE_SNAP_PAGE_LIMIT ||
+        (reportedTotalCount > 0 && collectedItems.length >= reportedTotalCount)
+      ) {
+        break;
+      }
+    }
+
+    return { ok: true, items: collectedItems, shareTitle, reportedTotalCount };
+  }
+
   async saveShareLink(request: Pan115ShareSaveRequest): Promise<Pan115ShareSaveResult> {
     const targetCid = (request.targetCid ?? this.defaultCid).trim() || "0";
     const parsed = parsePan115ShareUrl(request.shareUrl, request.extractCode);
@@ -867,110 +1084,127 @@ export class Pan115OfflineAdapter {
         itemNames: [],
         errorCode: "MISSING_CREDENTIALS",
         message: "转存 115 分享链接需要扫码登录凭证（PAN115_COOKIE），当前系统钥匙串尚未配置。",
-        reauthGuidance:
-          "请先调用 start_115_qr_login，在自动打开的本机二维码网页中用手机 115 App 扫码确认登录。"
+        reauthGuidance: "请使用返回的 115 二维码网页链接扫码登录后重试。"
       };
     }
 
-    // Step 1: Paginate /share/snap up to SHARE_SNAP_MAX_PAGES (500 top-level items)
-    const collectedItems: Pan115ShareSnapItem[] = [];
-    let shareTitle: string | undefined;
-    let reportedTotalCount = 0;
+    // Step 1: Paginate /share/snap at root cid=0
+    const rootSnap = await this.fetchShareSnapAllPages(
+      parsed.shareCode,
+      parsed.receiveCode,
+      "0",
+      cookie
+    );
+    if (!rootSnap.ok) {
+      return {
+        ok: false,
+        channel: "115",
+        shareCode: parsed.shareCode,
+        targetCid,
+        receivedCount: 0,
+        itemNames: [],
+        errorCode: rootSnap.errorCode,
+        message: rootSnap.message,
+        reauthGuidance: rootSnap.reauthGuidance
+      };
+    }
 
-    for (let pageIndex = 0; pageIndex < SHARE_SNAP_MAX_PAGES; pageIndex += 1) {
-      const offset = pageIndex * SHARE_SNAP_PAGE_LIMIT;
-      const snapUrl = new URL(`${this.webApiBaseUrl}/share/snap`);
-      snapUrl.searchParams.set("share_code", parsed.shareCode);
-      snapUrl.searchParams.set("receive_code", parsed.receiveCode);
-      snapUrl.searchParams.set("offset", String(offset));
-      snapUrl.searchParams.set("limit", String(SHARE_SNAP_PAGE_LIMIT));
-      snapUrl.searchParams.set("cid", "0");
+    let itemsToReceive = rootSnap.items;
+    let shareTitle = rootSnap.shareTitle;
+    let reportedTotalCount = rootSnap.reportedTotalCount;
+    let filteredByEpisodeRange = false;
+    let skippedCount = 0;
+    let episodeFilterNote = "";
 
-      assertSafeOutboundUrl(snapUrl.toString(), {
-        allowedHostSuffixes: ["webapi.115.com", "115.com"]
-      });
+    // Optional selective episode filtering (including safe 1-level wrapper-folder descent)
+    const hasEpFilter = request.episodeFrom !== undefined || request.episodeTo !== undefined;
+    if (hasEpFilter && rootSnap.items.length > 0) {
+      let candidateItems = rootSnap.items;
+      const singleRoot = rootSnap.items.length === 1 ? rootSnap.items[0] : undefined;
+      const singleIsFolder =
+        singleRoot &&
+        (!singleRoot.fid || String(singleRoot.fid) === "0") &&
+        Boolean(singleRoot.cid && String(singleRoot.cid) !== "0");
 
-      const snapRes = await this.fetchImpl(snapUrl.toString(), {
-        method: "GET",
-        headers: {
-          Cookie: cookie,
-          "User-Agent": DEFAULT_WEB_USER_AGENT,
-          Referer: "https://115.com/",
-          Accept: "application/json"
-        }
-      });
-
-      const snapParsed = await parseJsonBody<Pan115ShareSnapResponse>(snapRes);
-      if (!snapParsed.ok || !snapParsed.data) {
-        const expired = looksLikeCookieAuthExpired(
-          String(snapRes.status),
-          snapParsed.rawPreview,
-          snapRes.status
+      if (singleIsFolder && singleRoot?.cid) {
+        const innerSnap = await this.fetchShareSnapAllPages(
+          parsed.shareCode,
+          parsed.receiveCode,
+          String(singleRoot.cid).trim(),
+          cookie
         );
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
-          message: `读取 115 分享列表返回非 JSON 响应（HTTP ${snapRes.status}），登录会话可能已失效。`,
-          reauthGuidance: "请调用 start_115_qr_login 重新扫码登录 115。"
-        };
+        if (!innerSnap.ok) {
+          if (innerSnap.errorCode === "COOKIE_EXPIRED" || innerSnap.errorCode === "INVALID_RESPONSE") {
+            return {
+              ok: false,
+              channel: "115",
+              shareCode: parsed.shareCode,
+              targetCid,
+              shareTitle: shareTitle ?? singleRoot.n?.trim(),
+              receivedCount: 0,
+              itemNames: [],
+              errorCode: innerSnap.errorCode,
+              message: innerSnap.message,
+              reauthGuidance: innerSnap.reauthGuidance
+            };
+          }
+        } else if (innerSnap.items.length > 0) {
+          candidateItems = innerSnap.items;
+          if (!shareTitle && singleRoot.n?.trim()) shareTitle = singleRoot.n.trim();
+          reportedTotalCount = innerSnap.reportedTotalCount;
+        }
       }
 
-      const snapPayload = snapParsed.data;
-      const snapCode = String(snapPayload.errno ?? (snapRes.ok ? "" : snapRes.status));
-      const snapMsg = snapPayload.error ?? `HTTP ${snapRes.status}`;
+      const annotated = candidateItems.map((item) => ({
+        item,
+        episodes: parseSeriesInfo(item.n ?? "").episodes
+      }));
+      const epAnnotatedCount = annotated.filter((a) => a.episodes.length > 0).length;
 
-      if (looksLikeCookieAuthExpired(snapCode, snapMsg, snapRes.status)) {
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: "COOKIE_EXPIRED",
-          message: `115 扫码会话已失效（code=${snapCode}）：${snapMsg}`,
-          reauthGuidance: "请调用 start_115_qr_login 重新扫码登录 115。"
-        };
-      }
+      if (epAnnotatedCount >= 2 || (epAnnotatedCount === 1 && candidateItems.length === 1)) {
+        const matched = annotated
+          .filter(
+            (a) =>
+              a.episodes.length > 0 &&
+              a.episodes.some((ep) => isEpisodeInTargetRange(ep, request.episodeFrom, request.episodeTo))
+          )
+          .map((a) => a.item);
 
-      if (!snapRes.ok || !isPositiveState(snapPayload.state)) {
-        return {
-          ok: false,
-          channel: "115",
-          shareCode: parsed.shareCode,
-          targetCid,
-          receivedCount: 0,
-          itemNames: [],
-          errorCode: snapCode || "SHARE_SNAP_FAILED",
-          message: `读取 115 分享内容失败（code=${snapCode || "unknown"}）：${snapMsg}（请确认链接未失效且访问码正确）。`
-        };
-      }
+        if (matched.length === 0) {
+          const itemNamesPreview = candidateItems
+            .map((item) => item.n?.trim() ?? "")
+            .filter(Boolean)
+            .slice(0, 10);
+          return {
+            ok: false,
+            channel: "115",
+            shareCode: parsed.shareCode,
+            targetCid,
+            shareTitle: shareTitle ?? itemNamesPreview[0],
+            receivedCount: 0,
+            skippedCount: candidateItems.length,
+            filteredByEpisodeRange: true,
+            itemNames: itemNamesPreview,
+            errorCode: "NO_MATCHING_EPISODES",
+            message: "该 115 分享内仅包含范围外的旧集数，未发现符合指定区间的新集数，已跳过以避免重复转存。"
+          };
+        }
 
-      if (!shareTitle && snapPayload.data?.shareinfo?.share_title?.trim()) {
-        shareTitle = snapPayload.data.shareinfo.share_title.trim();
-      }
-      if (typeof snapPayload.data?.count === "number") {
-        reportedTotalCount = snapPayload.data.count;
-      }
-
-      const pageItems = snapPayload.data?.list ?? [];
-      collectedItems.push(...pageItems);
-
-      if (
-        pageItems.length < SHARE_SNAP_PAGE_LIMIT ||
-        (reportedTotalCount > 0 && collectedItems.length >= reportedTotalCount)
-      ) {
-        break;
+        if (matched.length < candidateItems.length) {
+          itemsToReceive = matched;
+          filteredByEpisodeRange = true;
+          skippedCount = candidateItems.length - matched.length;
+          episodeFilterNote = `（已按集数筛选：仅转存 ${matched.length} 个新文件，跳过 ${skippedCount} 个范围外文件）`;
+        } else if (singleIsFolder) {
+          itemsToReceive = matched;
+        }
+      } else {
+        episodeFilterNote = "（分享内容未按单集命名，已安全全量转存）";
       }
     }
 
-    const fileIds = collectedItems.map(normalize115ItemId).filter((id) => id.length > 0);
-    const itemNames = collectedItems
+    const fileIds = itemsToReceive.map(normalize115ItemId).filter((id) => id.length > 0);
+    const itemNames = itemsToReceive
       .map((item) => item.n?.trim() ?? "")
       .filter(Boolean)
       .slice(0, 10);
@@ -1072,8 +1306,8 @@ export class Pan115OfflineAdapter {
     }
 
     const truncatedNotice =
-      reportedTotalCount > fileIds.length
-        ? `（注意：分享根目录共 ${reportedTotalCount} 项，本次仅转存前 ${fileIds.length} 项）`
+      reportedTotalCount > (filteredByEpisodeRange ? fileIds.length + skippedCount : fileIds.length)
+        ? `（注意：分享列表共 ${reportedTotalCount} 项，本次仅检查/转存前 ${filteredByEpisodeRange ? fileIds.length + skippedCount : fileIds.length} 项）`
         : "";
 
     return {
@@ -1083,8 +1317,10 @@ export class Pan115OfflineAdapter {
       targetCid,
       shareTitle,
       receivedCount: fileIds.length,
+      skippedCount: filteredByEpisodeRange ? skippedCount : undefined,
+      filteredByEpisodeRange: filteredByEpisodeRange || undefined,
       itemNames,
-      message: `已成功将 115 分享${shareTitle ? `「${shareTitle}」` : ""}（共 ${fileIds.length} 个顶级项目）转存至目录 cid=${targetCid}${truncatedNotice}。`
+      message: `已成功将 115 分享${shareTitle ? `「${shareTitle}」` : ""}（共 ${fileIds.length} 个项目）转存至目录 cid=${targetCid}${episodeFilterNote}${truncatedNotice}。`
     };
   }
 
@@ -1311,6 +1547,742 @@ export class Pan115OfflineAdapter {
       tasks,
       totalCount: payload.count ?? payload.data?.count ?? tasks.length,
       message: `获取到 ${tasks.length} 条 115 离线任务（第 ${safePage} 页）。`
+    };
+  }
+
+  async listSubfolders(
+    parentCid = "0",
+    preloadedCookie?: string
+  ): Promise<{
+    ok: boolean;
+    folders: Pan115FolderEntry[];
+    errorCode?: string;
+    message: string;
+    reauthGuidance?: string;
+  }> {
+    const cookie = preloadedCookie ?? (await this.options.secretStore.getSecret("PAN115_COOKIE"));
+    if (!cookie) {
+      return {
+        ok: false,
+        folders: [],
+        errorCode: "MISSING_CREDENTIALS",
+        message: "管理 115 目录需要扫码登录凭证（PAN115_COOKIE），当前系统钥匙串尚未配置。",
+        reauthGuidance: "请使用返回的 115 二维码网页链接扫码登录后重试。"
+      };
+    }
+
+    const safeParentCid = parentCid.trim() || "0";
+    const folders: Pan115FolderEntry[] = [];
+    const seenCids = new Set<string>();
+    const PAGE_LIMIT = 200;
+    const MAX_PAGES = 5;
+
+    for (let page = 0; page < MAX_PAGES; page += 1) {
+      const offset = page * PAGE_LIMIT;
+      const endpoint = new URL(`${this.webApiBaseUrl}/files`);
+      endpoint.searchParams.set("aid", "1");
+      endpoint.searchParams.set("cid", safeParentCid);
+      endpoint.searchParams.set("o", "user_ptime");
+      endpoint.searchParams.set("asc", "0");
+      endpoint.searchParams.set("offset", String(offset));
+      endpoint.searchParams.set("show_dir", "1");
+      endpoint.searchParams.set("limit", String(PAGE_LIMIT));
+      endpoint.searchParams.set("snap", "0");
+      endpoint.searchParams.set("record_open_time", "1");
+      endpoint.searchParams.set("format", "json");
+
+      assertSafeOutboundUrl(endpoint.toString(), {
+        allowedHostSuffixes: ["webapi.115.com", "115.com"]
+      });
+
+      const res = await this.fetchImpl(endpoint.toString(), {
+        method: "GET",
+        headers: {
+          Cookie: cookie,
+          "User-Agent": DEFAULT_WEB_USER_AGENT,
+          Referer: "https://115.com/",
+          Accept: "application/json"
+        }
+      });
+
+      const parsed = await parseJsonBody<Pan115FilesListResponse>(res);
+      if (!parsed.ok || !parsed.data) {
+        const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+        return {
+          ok: false,
+          folders: [],
+          errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+          message: `读取 115 目录列表返回非 JSON 响应（HTTP ${res.status}），登录会话可能已失效。`,
+          reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+        };
+      }
+
+      const payload = parsed.data;
+      const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+      const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+
+      if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+        return {
+          ok: false,
+          folders: [],
+          errorCode: "COOKIE_EXPIRED",
+          message: `115 扫码会话已失效（code=${rawCode}）：${rawMsg}`,
+          reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+        };
+      }
+
+      if (!res.ok || !isPositiveState(payload.state)) {
+        return {
+          ok: false,
+          folders: [],
+          errorCode: rawCode || "LIST_FOLDERS_FAILED",
+          message: `读取 115 目录失败（code=${rawCode || "unknown"}）：${rawMsg}`
+        };
+      }
+
+      const pageItems = payload.data ?? [];
+      for (const item of pageItems) {
+        const fid = item.fid !== undefined && item.fid !== null ? String(item.fid).trim() : "";
+        const cid = item.cid !== undefined && item.cid !== null ? String(item.cid).trim() : "";
+        const name = typeof item.n === "string" ? item.n.trim() : "";
+        if ((!fid || fid === "0") && cid && cid !== "0" && name && !seenCids.has(cid)) {
+          seenCids.add(cid);
+          folders.push({ cid, name });
+        }
+      }
+
+      if (
+        pageItems.length < PAGE_LIMIT ||
+        (typeof payload.count === "number" && offset + pageItems.length >= payload.count)
+      ) {
+        break;
+      }
+    }
+
+    return {
+      ok: true,
+      folders,
+      message: `已获取目录 cid=${safeParentCid} 下共 ${folders.length} 个子目录。`
+    };
+  }
+
+  private async createFolder(
+    parentCid: string,
+    folderName: string,
+    cookie: string
+  ): Promise<{
+    ok: boolean;
+    cid?: string;
+    duplicate?: boolean;
+    errorCode?: string;
+    message: string;
+    reauthGuidance?: string;
+  }> {
+    const endpoint = `${this.webApiBaseUrl}/files/add`;
+    assertSafeOutboundUrl(endpoint, {
+      allowedHostSuffixes: ["webapi.115.com", "115.com"]
+    });
+
+    const form = new URLSearchParams();
+    form.set("pid", parentCid);
+    form.set("cname", folderName);
+
+    const res = await this.fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        Cookie: cookie,
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
+        Origin: "https://115.com",
+        Referer: "https://115.com/",
+        Accept: "application/json"
+      },
+      body: form.toString()
+    });
+
+    const parsed = await parseJsonBody<Pan115FileAddResponse>(res);
+    if (!parsed.ok || !parsed.data) {
+      const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+      return {
+        ok: false,
+        errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+        message: `创建 115 目录「${folderName}」返回非 JSON 响应（HTTP ${res.status}）。`,
+        reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+      };
+    }
+
+    const payload = parsed.data;
+    const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+    const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+
+    if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+      return {
+        ok: false,
+        errorCode: "COOKIE_EXPIRED",
+        message: `115 扫码会话已失效（code=${rawCode}）：${rawMsg}`,
+        reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+      };
+    }
+
+    if (!res.ok || !isPositiveState(payload.state)) {
+      if (rawCode === "20004" || /已存在|exist/i.test(rawMsg)) {
+        return {
+          ok: false,
+          duplicate: true,
+          errorCode: rawCode || "20004",
+          message: `目录「${folderName}」已存在，将尝试复用现有目录。`
+        };
+      }
+      return {
+        ok: false,
+        errorCode: rawCode || "CREATE_FOLDER_FAILED",
+        message: `创建 115 目录「${folderName}」失败（code=${rawCode || "unknown"}）：${rawMsg}`
+      };
+    }
+
+    const cid = String(payload.cid ?? payload.file_id ?? "").trim();
+    if (!cid || cid === "0") {
+      return {
+        ok: false,
+        errorCode: "INVALID_FOLDER_CID",
+        message: `创建 115 目录「${folderName}」成功但未返回有效 cid。`
+      };
+    }
+
+    return {
+      ok: true,
+      cid,
+      message: `已创建 115 目录「${folderName}」(cid=${cid})。`
+    };
+  }
+
+  async checkFolderExists(cid: string): Promise<{
+    ok: boolean;
+    exists: boolean;
+    errorCode?: string;
+    message: string;
+    reauthGuidance?: string;
+  }> {
+    const cookie = await this.options.secretStore.getSecret("PAN115_COOKIE");
+    if (!cookie) {
+      return {
+        ok: false,
+        exists: false,
+        errorCode: "MISSING_CREDENTIALS",
+        message: "校验 115 目录需要扫码登录凭证（PAN115_COOKIE），当前系统钥匙串尚未配置。",
+        reauthGuidance: "请使用返回的 115 二维码网页链接扫码登录后重试。"
+      };
+    }
+
+    const safeCid = cid.trim();
+    if (!/^\d+$/.test(safeCid)) {
+      return { ok: true, exists: false, message: `无效的 115 目录 cid：${safeCid}` };
+    }
+
+    const endpoint = new URL(`${this.webApiBaseUrl}/files`);
+    endpoint.searchParams.set("aid", "1");
+    endpoint.searchParams.set("cid", safeCid);
+    endpoint.searchParams.set("offset", "0");
+    endpoint.searchParams.set("limit", "1");
+    endpoint.searchParams.set("show_dir", "1");
+    endpoint.searchParams.set("format", "json");
+
+    assertSafeOutboundUrl(endpoint.toString(), {
+      allowedHostSuffixes: ["webapi.115.com", "115.com"]
+    });
+
+    const res = await this.fetchImpl(endpoint.toString(), {
+      method: "GET",
+      headers: {
+        Cookie: cookie,
+        "User-Agent": DEFAULT_WEB_USER_AGENT,
+        Referer: "https://115.com/",
+        Accept: "application/json"
+      }
+    });
+
+    const parsed = await parseJsonBody<Pan115FilesListResponse>(res);
+    if (!parsed.ok || !parsed.data) {
+      const expired = looksLikeCookieAuthExpired(String(res.status), parsed.rawPreview, res.status);
+      return {
+        ok: false,
+        exists: false,
+        errorCode: expired ? "COOKIE_EXPIRED" : "INVALID_RESPONSE",
+        message: `校验 115 目录返回非 JSON 响应（HTTP ${res.status}）。`,
+        reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+      };
+    }
+
+    const payload = parsed.data;
+    const rawCode = String(payload.errno ?? payload.errNo ?? payload.code ?? (res.ok ? "" : res.status));
+    const rawMsg = payload.error ?? payload.error_msg ?? payload.message ?? `HTTP ${res.status}`;
+    if (looksLikeCookieAuthExpired(rawCode, rawMsg, res.status)) {
+      return {
+        ok: false,
+        exists: false,
+        errorCode: "COOKIE_EXPIRED",
+        message: `115 扫码会话已失效（code=${rawCode}）：${rawMsg}`,
+        reauthGuidance: "请使用返回的 115 二维码网页链接重新扫码登录。"
+      };
+    }
+
+    if (!res.ok || !isPositiveState(payload.state)) {
+      const isExplicitNotFound =
+        res.ok &&
+        (rawCode === "50038" ||
+          rawCode === "50003" ||
+          rawCode === "20003" ||
+          /不存在|已删除|not\s*exist/i.test(rawMsg));
+      if (isExplicitNotFound) {
+        return {
+          ok: true,
+          exists: false,
+          message: `目录 cid=${safeCid} 不存在或已删除（code=${rawCode || "unknown"}）。`
+        };
+      }
+      return {
+        ok: false,
+        exists: false,
+        errorCode: rawCode || (res.ok ? "CHECK_FOLDER_FAILED" : `HTTP_${res.status}`),
+        message: `校验 115 目录暂时失败（HTTP ${res.status}, code=${rawCode || "unknown"}）：${rawMsg}`
+      };
+    }
+
+    return { ok: true, exists: true, message: `目录 cid=${safeCid} 存在。` };
+  }
+
+  private matchExistingFolder(
+    folders: Pan115FolderEntry[],
+    segment: string,
+    extraAliases: string[] = [],
+    allowPrefixVariant = false
+  ): Pan115FolderEntry | undefined {
+    const exact = folders.find((f) => f.name === segment);
+    if (exact) return exact;
+
+    const segLower = segment.toLowerCase();
+    const ci = folders.find((f) => f.name.toLowerCase() === segLower);
+    if (ci) return ci;
+
+    const aliasCandidates = new Set<string>(
+      extraAliases.map((a) => sanitize115FolderName(a).toLowerCase()).filter(Boolean)
+    );
+    const seasonMatch = segment.match(/^Season\s*0?(\d{1,2})$/i);
+    if (seasonMatch?.[1]) {
+      const n = Number(seasonMatch[1]);
+      const pad = String(n).padStart(2, "0");
+      const toZhNum = (num: number): string => {
+        const d = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+        if (num >= 1 && num <= 9) return d[num]!;
+        if (num === 10) return "十";
+        if (num > 10 && num < 20) return `十${d[num - 10]}`;
+        if (num === 20) return "二十";
+        if (num > 20 && num < 30) return `二十${d[num - 20]}`;
+        if (num === 30) return "三十";
+        return "";
+      };
+      const zh = toZhNum(n);
+      for (const variant of [
+        `season ${pad}`,
+        `season ${n}`,
+        `season${pad}`,
+        `s${pad}`,
+        `s${n}`,
+        `第${n}季`,
+        ...(zh ? [`第${zh}季`] : [])
+      ]) {
+        aliasCandidates.add(variant);
+      }
+    }
+
+    for (const f of folders) {
+      if (aliasCandidates.has(f.name.toLowerCase())) {
+        return f;
+      }
+    }
+
+    if (allowPrefixVariant) {
+      const prefixTargets = [segLower, ...Array.from(aliasCandidates)].filter((p) => p.length >= 2);
+      for (const f of folders) {
+        const fLower = f.name.toLowerCase();
+        for (const p of prefixTargets) {
+          if (fLower.startsWith(p) && fLower.length > p.length) {
+            const rest = fLower.slice(p.length);
+            // Match ONLY year/ID/tag suffixes (e.g. "三体 (2023)", "三体 2023", "三体 [4K]") — never sequels/spin-offs like "三体 动画版" or "Dune Part Two"
+            if (/^\s*(?:[（([【{]|(?:19[5-9]\d|20[0-3]\d)\b)/.test(rest)) {
+              return f;
+            }
+          }
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  async ensureFolderPath(
+    folderPath: string,
+    baseCid?: string,
+    options?: { segmentAliases?: string[][] }
+  ): Promise<Pan115FolderEnsureResult> {
+    const startCid = (baseCid ?? this.defaultCid).trim() || "0";
+    const segments = folderPath
+      .split("/")
+      .map((s) => sanitize115FolderName(s))
+      .filter(Boolean)
+      .slice(0, 6);
+
+    const normalizedPath = segments.length > 0 ? `/${segments.join("/")}` : "/";
+
+    const cookie = await this.options.secretStore.getSecret("PAN115_COOKIE");
+    if (!cookie) {
+      return {
+        ok: false,
+        targetCid: startCid,
+        normalizedPath,
+        createdSegments: [],
+        reusedSegments: [],
+        errorCode: "MISSING_CREDENTIALS",
+        message: "创建/复用 115 目录需要扫码登录凭证（PAN115_COOKIE），当前系统钥匙串尚未配置。",
+        reauthGuidance: "请使用返回的 115 二维码网页链接扫码登录后重试。"
+      };
+    }
+
+    if (segments.length === 0) {
+      return {
+        ok: true,
+        targetCid: startCid,
+        normalizedPath: "/",
+        createdSegments: [],
+        reusedSegments: [],
+        message: `使用基础目录 cid=${startCid}。`
+      };
+    }
+
+    let currentCid = startCid;
+    const createdSegments: string[] = [];
+    const reusedSegments: string[] = [];
+
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const seg = segments[segIdx]!;
+      const segAliases = options?.segmentAliases?.[segIdx] ?? [];
+      const allowPrefixVariant = segIdx === 0;
+
+      const listed = await this.listSubfolders(currentCid, cookie);
+      if (!listed.ok) {
+        return {
+          ok: false,
+          targetCid: currentCid,
+          normalizedPath,
+          createdSegments,
+          reusedSegments,
+          errorCode: listed.errorCode,
+          message: listed.message,
+          reauthGuidance: listed.reauthGuidance
+        };
+      }
+
+      const existing = this.matchExistingFolder(listed.folders, seg, segAliases, allowPrefixVariant);
+
+      if (existing) {
+        currentCid = existing.cid;
+        reusedSegments.push(existing.name);
+        continue;
+      }
+
+      const created = await this.createFolder(currentCid, seg, cookie);
+      if (created.ok && created.cid) {
+        currentCid = created.cid;
+        createdSegments.push(seg);
+        continue;
+      }
+
+      if (created.duplicate) {
+        const relisted = await this.listSubfolders(currentCid, cookie);
+        if (!relisted.ok) {
+          return {
+            ok: false,
+            targetCid: currentCid,
+            normalizedPath,
+            createdSegments,
+            reusedSegments,
+            errorCode: relisted.errorCode,
+            message: relisted.message,
+            reauthGuidance: relisted.reauthGuidance
+          };
+        }
+        const recovered = this.matchExistingFolder(
+          relisted.folders,
+          seg,
+          segAliases,
+          allowPrefixVariant
+        );
+        if (recovered) {
+          currentCid = recovered.cid;
+          reusedSegments.push(recovered.name);
+          continue;
+        }
+      }
+
+      return {
+        ok: false,
+        targetCid: currentCid,
+        normalizedPath,
+        createdSegments,
+        reusedSegments,
+        errorCode: created.errorCode,
+        message: created.message,
+        reauthGuidance: created.reauthGuidance
+      };
+    }
+
+    return {
+      ok: true,
+      targetCid: currentCid,
+      normalizedPath,
+      createdSegments,
+      reusedSegments,
+      message: `已就绪 115 目录 ${normalizedPath} (cid=${currentCid})。`
+    };
+  }
+
+  async saveSeasonPack(request: Pan115SeasonPackSaveRequest): Promise<Pan115SeasonPackSaveResult> {
+    const rawItems = request.items ?? [];
+    if (rawItems.length === 0 || rawItems.length > 20) {
+      return {
+        ok: false,
+        partialSuccess: false,
+        channel: "115",
+        targetCid: (request.baseCid ?? this.defaultCid).trim() || "0",
+        folderPath: request.folderPath,
+        createdSegments: [],
+        reusedSegments: [],
+        succeededCount: 0,
+        failedCount: rawItems.length === 0 ? 1 : rawItems.length,
+        itemResults: [],
+        errorCode: "INVALID_INPUT",
+        message: "整季打包转存需要 1 到 20 条有效链接。"
+      };
+    }
+
+    let targetCid = "";
+    let resolvedFolderPath = request.folderPath;
+    let createdSegments: string[] = [];
+    let reusedSegments: string[] = [];
+    let reusedExistingCid = false;
+    let staleCidForgotten: string | undefined;
+
+    if (request.targetCidOverride && /^\d+$/.test(request.targetCidOverride.trim())) {
+      const overrideCid = request.targetCidOverride.trim();
+      const existsRes = await this.checkFolderExists(overrideCid);
+      if (!existsRes.ok) {
+        return {
+          ok: false,
+          partialSuccess: false,
+          channel: "115",
+          targetCid: overrideCid,
+          folderPath: request.folderPath,
+          createdSegments: [],
+          reusedSegments: [],
+          succeededCount: 0,
+          failedCount: rawItems.length,
+          itemResults: [],
+          errorCode: existsRes.errorCode,
+          message: existsRes.message,
+          reauthGuidance: existsRes.reauthGuidance
+        };
+      }
+      if (existsRes.exists) {
+        targetCid = overrideCid;
+        reusedExistingCid = true;
+      } else {
+        staleCidForgotten = overrideCid;
+      }
+    }
+
+    if (!targetCid) {
+      const folderRes = await this.ensureFolderPath(request.folderPath, request.baseCid, {
+        segmentAliases: request.segmentAliases
+      });
+      if (!folderRes.ok) {
+        return {
+          ok: false,
+          partialSuccess: false,
+          channel: "115",
+          targetCid: folderRes.targetCid,
+          folderPath: folderRes.normalizedPath,
+          staleCidForgotten,
+          createdSegments: folderRes.createdSegments,
+          reusedSegments: folderRes.reusedSegments,
+          succeededCount: 0,
+          failedCount: rawItems.length,
+          itemResults: [],
+          errorCode: folderRes.errorCode,
+          message: folderRes.message,
+          reauthGuidance: folderRes.reauthGuidance
+        };
+      }
+      targetCid = folderRes.targetCid;
+      resolvedFolderPath = folderRes.normalizedPath;
+      createdSegments = folderRes.createdSegments;
+      reusedSegments = folderRes.reusedSegments;
+    }
+    const itemResults: Pan115SeasonPackItemResult[] = [];
+    const shareItems: Pan115SeasonPackItemInput[] = [];
+    const offlineItems: Pan115SeasonPackItemInput[] = [];
+
+    for (const item of rawItems) {
+      const trimmedUrl = item.url.trim();
+      if (isPan115ShareUrl(trimmedUrl)) {
+        shareItems.push({ ...item, url: trimmedUrl });
+      } else if (isSupportedOfflineUri(trimmedUrl)) {
+        offlineItems.push({ ...item, url: trimmedUrl });
+      } else {
+        itemResults.push({
+          candidateIndex: item.candidateIndex,
+          label: item.label,
+          kind: "invalid",
+          ok: false,
+          receivedCount: 0,
+          errorCode: "UNSUPPORTED_URI",
+          message: `不支持的 115 链接协议：${trimmedUrl.slice(0, 48)}`
+        });
+      }
+    }
+
+    let authAbortCode: string | undefined;
+    let authAbortMessage: string | undefined;
+    let authAbortGuidance: string | undefined;
+
+    for (let i = 0; i < shareItems.length; i += 1) {
+      const share = shareItems[i]!;
+      if (authAbortCode) {
+        itemResults.push({
+          candidateIndex: share.candidateIndex,
+          label: share.label,
+          kind: "share",
+          ok: false,
+          receivedCount: 0,
+          errorCode: authAbortCode,
+          message: "因前序 115 授权失效已中止，未执行。"
+        });
+        continue;
+      }
+
+      const res = await this.saveShareLink({
+        shareUrl: share.url,
+        extractCode: share.extractCode,
+        targetCid,
+        episodeFrom: request.episodeFrom,
+        episodeTo: request.episodeTo
+      });
+      itemResults.push({
+        candidateIndex: share.candidateIndex,
+        label: share.label ?? res.shareTitle,
+        kind: "share",
+        ok: res.ok,
+        receivedCount: res.receivedCount,
+        skippedCount: res.skippedCount,
+        skippedNoMatch: !res.ok && res.errorCode === "NO_MATCHING_EPISODES" ? true : undefined,
+        filteredByEpisodeRange: res.filteredByEpisodeRange,
+        itemNames: res.itemNames,
+        errorCode: res.errorCode,
+        message: res.message
+      });
+
+      if (
+        !res.ok &&
+        (res.errorCode === "COOKIE_EXPIRED" ||
+          res.errorCode === "MISSING_CREDENTIALS" ||
+          res.errorCode === "INVALID_COOKIE")
+      ) {
+        authAbortCode = res.errorCode;
+        authAbortMessage = res.message;
+        authAbortGuidance = res.reauthGuidance;
+      }
+    }
+
+    for (const off of offlineItems) {
+      if (authAbortCode) {
+        itemResults.push({
+          candidateIndex: off.candidateIndex,
+          label: off.label,
+          kind: "offline",
+          ok: false,
+          receivedCount: 0,
+          errorCode: authAbortCode,
+          message: "因前序 115 授权失效已中止，未执行。"
+        });
+        continue;
+      }
+
+      const offlineRes = await this.addOfflineTasks({
+        urls: [off.url],
+        targetCid,
+        confirmedManualReview: request.confirmedManualReview
+      });
+
+      itemResults.push({
+        candidateIndex: off.candidateIndex,
+        label: off.label,
+        kind: "offline",
+        ok: offlineRes.ok,
+        receivedCount: offlineRes.ok ? 1 : 0,
+        errorCode: offlineRes.errorCode,
+        message: offlineRes.ok ? `已提交离线任务至目录 cid=${targetCid}。` : offlineRes.message
+      });
+
+      if (
+        !offlineRes.ok &&
+        (offlineRes.errorCode === "COOKIE_EXPIRED" ||
+          offlineRes.errorCode === "MISSING_CREDENTIALS" ||
+          offlineRes.errorCode === "INVALID_COOKIE" ||
+          offlineRes.errorCode === PAN115_AUTH_EXPIRED_CODE)
+      ) {
+        authAbortCode = offlineRes.errorCode;
+        authAbortMessage = offlineRes.message;
+        authAbortGuidance = offlineRes.reauthGuidance;
+      }
+    }
+
+    const succeededCount = itemResults.filter((r) => r.ok).length;
+    const skippedNoMatchCount = itemResults.filter((r) => r.skippedNoMatch).length;
+    const failedCount = itemResults.filter((r) => !r.ok && !r.skippedNoMatch).length;
+    const partialSuccess = succeededCount > 0 && failedCount > 0;
+    const ok = succeededCount > 0 && failedCount === 0 && !authAbortCode;
+    const skipNote =
+      skippedNoMatchCount > 0 ? `，另有 ${skippedNoMatchCount} 条旧分享无目标区间新集数已跳过` : "";
+
+    const folderActionNote = reusedExistingCid
+      ? "续传复用原目录"
+      : createdSegments.length > 0
+        ? `新建目录 ${createdSegments.join("/")}`
+        : `复用已有目录`;
+
+    const summary = authAbortCode
+      ? `目录 ${resolvedFolderPath} (cid=${targetCid}) 处理中检测到 115 授权失效（已成功 ${succeededCount} 项）：${authAbortMessage ?? ""}`
+      : ok
+        ? `已将 ${succeededCount} 条链接统一转存至 115 目录 ${resolvedFolderPath} (cid=${targetCid}，${folderActionNote}${skipNote})。`
+        : succeededCount === 0 && skippedNoMatchCount > 0 && failedCount === 0
+          ? `未发现符合指定区间的新集数（已跳过 ${skippedNoMatchCount} 条旧分享）。`
+          : `向 115 目录 ${resolvedFolderPath} (cid=${targetCid}) 批量转存完成：成功 ${succeededCount} 项，失败 ${failedCount} 项${skipNote}。`;
+
+    return {
+      ok,
+      partialSuccess,
+      channel: "115",
+      targetCid,
+      folderPath: resolvedFolderPath,
+      reusedExistingCid,
+      staleCidForgotten,
+      createdSegments,
+      reusedSegments,
+      succeededCount,
+      failedCount,
+      itemResults,
+      errorCode: authAbortCode ?? (ok ? undefined : "SEASON_PACK_PARTIAL_OR_FAILED"),
+      message: summary,
+      reauthGuidance: authAbortGuidance
     };
   }
 }

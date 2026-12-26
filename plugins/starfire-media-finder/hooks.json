@@ -2,7 +2,7 @@
   "media-write-gate": {
     "PreToolUse": [
       {
-        "matcher": ".*(add_115_offline_task|save_115_share_link|transfer_to_baidu).*",
+        "matcher": ".*(add_115_offline_task|save_115_share_link|save_115_season_pack|transfer_to_baidu).*",
         "hooks": [
           {
             "type": "command",
@@ -16,7 +16,7 @@
   "media-secret-guard": {
     "PostToolUse": [
       {
-        "matcher": ".*(starfire-media-finder|resolve_media_metadata|search_media_resources|start_115_qr_login|check_115_qr_login|save_115_share_link|add_115_offline_task|list_115_offline_tasks|transfer_to_baidu|check_adapter_status).*",
+        "matcher": ".*(starfire-media-finder|resolve_media_metadata|search_media_resources|start_115_qr_login|check_115_qr_login|save_115_share_link|save_115_season_pack|add_115_offline_task|list_115_offline_tasks|list_115_folders|set_115_default_folder|transfer_to_baidu|check_adapter_status).*",
         "hooks": [
           {
             "type": "command",

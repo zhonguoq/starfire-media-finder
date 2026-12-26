@@ -296,6 +296,7 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
       metadata: null,
       metadataWarnings: [],
       candidates,
+      seasonGroups: [],
       totalRawCount: raw.length,
       filteredOutCount,
       providerErrors: [],
@@ -450,5 +451,114 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     expect(malicious?.riskLevel).toBe("high");
     expect(malicious?.requiresManualConfirmation).toBe(true);
     expect(malicious?.rankScore).toBeLessThan(best.rankScore);
+    expect(result.seasonGroups).toEqual([]);
+  });
+
+  it("REQ-16: populates seasonGroups for TV/anime queries with scattered links and renders Markdown table", async () => {
+    const fakeMetaService = {
+      resolve: async () => ({
+        intent: { rawQuery: "三体 第一季", cleanedTitle: "三体", mediaType: "tv" as const, season: 1 },
+        primary: {
+          provider: "tmdb" as const,
+          externalId: "tmdb:tv:108545",
+          mediaType: "tv" as const,
+          title: "三体",
+          originalTitle: "Three-Body",
+          aliases: ["三体"],
+          year: 2023,
+          episodeCount: 24,
+          overview: ""
+        },
+        candidates: [],
+        warnings: []
+      })
+    } as unknown as MetadataService;
+
+    const tvProvider: SearchProvider = {
+      name: "pansou",
+      async search() {
+        return [
+          {
+            provider: "pansou",
+            title: "三体 S01E01-E12 1080p",
+            url: "https://115.com/s/sws1p1?password=aaaa",
+            extractCode: "aaaa"
+          },
+          {
+            provider: "pansou",
+            title: "三体 S01E13-E24 1080p",
+            url: "https://115.com/s/sws1p2?password=bbbb",
+            extractCode: "bbbb"
+          }
+        ];
+      }
+    };
+
+    const agg = new SearchAggregator(fakeMetaService, [tvProvider]);
+    const res = await agg.search({ query: "三体 第一季", mediaType: "tv", season: 1 });
+    expect(res.seasonGroups).toHaveLength(1);
+    expect(res.seasonGroups[0]?.packMode).toBe("assembled_scattered");
+    expect(res.seasonGroups[0]?.recommendedFolderPath).toBe("/三体/Season 01");
+    const md = formatCliMarkdownResults(res);
+    expect(md).toContain("按季整理与一键打包方案");
+    expect(md).toContain("`season-01`");
+    expect(md).toContain("/三体/Season 01");
+
+    // REQ-17: escape XSS in Season Pack fields and abort click handler when referenced indices are missing
+    const xssPayload = {
+      ...res,
+      seasonGroups: [
+        {
+          ...res.seasonGroups[0]!,
+          seasonLabel: '<img src=x onerror=alert(1)>',
+          recommendedFolderPath: '/三体/<script>bad</script>',
+          displayFolderPath: '/追剧/三体/<script>bad</script>',
+          reusingExistingFolder: true,
+          existingTargetCid: '920',
+          episodeFrom: 3,
+          offlineLinkCount: 1,
+          candidateIndices: [1, 99], // #99 does NOT exist in candidates -> must abort with toast!
+          notes: ['<svg onload=alert(2)>']
+        }
+      ]
+    };
+    const xssHtml = renderResultsCardHtml(xssPayload);
+    expect(xssHtml).not.toContain("<img src=x onerror=alert(1)>");
+    expect(xssHtml).not.toContain("<script>bad</script>");
+    expect(xssHtml).not.toContain("<svg onload=alert(2)>");
+    expect(xssHtml).toContain("包含离线链接");
+    expect(xssHtml).toContain("续传至已有目录");
+    expect(xssHtml).toContain("一键续传至原目录");
+    const scriptBody = xssHtml.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    const { runInNewContext } = await import("node:vm");
+    const posted: unknown[] = [];
+    const toast = { textContent: "", classList: { add: () => {} } };
+    let clickFn: (() => void) | null = null;
+    const fakeRoot = {
+      innerHTML: "",
+      querySelectorAll: () => [
+        {
+          getAttribute: (k: string) =>
+            k === "data-action" ? "pan115-season-pack" : k === "data-pack-id" ? "season-01" : null,
+          addEventListener: (_e: string, fn: () => void) => {
+            clickFn = fn;
+          }
+        }
+      ]
+    };
+    runInNewContext(scriptBody, {
+      window: {
+        addEventListener: () => {},
+        parent: { postMessage: (m: unknown) => posted.push(m) }
+      },
+      document: { getElementById: (id: string) => (id === "app" ? fakeRoot : id === "status-toast" ? toast : null) },
+      navigator: { clipboard: { writeText: async () => {} } }
+    });
+    expect(fakeRoot.innerHTML).not.toContain("<img src=x");
+    expect(fakeRoot.innerHTML).not.toContain("<script>bad</script>");
+    expect(fakeRoot.innerHTML).not.toContain("<svg onload=alert(2)>");
+    clickFn!();
+    expect(posted.some((m) => (m as { method?: string }).method === "tools/call")).toBe(false);
+    expect(toast.textContent).toContain("已失效");
   });
 });

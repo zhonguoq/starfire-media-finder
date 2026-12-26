@@ -2,17 +2,29 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { BaiduNetdiskAdapter } from "./adapters/baidu.js";
 import { Pan115QrAuthManager, type TunnelStarter } from "./adapters/pan115-auth.js";
-import { isPan115ShareUrl, Pan115OfflineAdapter } from "./adapters/pan115.js";
-import { loadConfig, type AppConfig } from "./config.js";
+import {
+  isPan115ShareUrl,
+  PAN115_AUTH_EXPIRED_CODE,
+  Pan115OfflineAdapter,
+  sanitize115FolderName
+} from "./adapters/pan115.js";
+import { loadConfig, readRuntimeFileConfig, updateRuntimeFileConfig, type AppConfig } from "./config.js";
 import { BangumiClient } from "./metadata/bangumi.js";
 import { PluggableNicheProvider } from "./metadata/niche.js";
 import { MetadataService } from "./metadata/service.js";
 import { TmdbClient, type FetchLike } from "./metadata/tmdb.js";
 import { SearchAggregator } from "./search/aggregator.js";
-import { DemoFixtureProvider, PanSouProvider, type SearchProvider } from "./search/pansou.js";
+import { assessCandidateRisk, normalizeUrlForDedup } from "./search/filter.js";
+import { DemoFixtureProvider, detectSourceType, PanSouProvider, type SearchProvider } from "./search/pansou.js";
+import { buildDisplayFolderPath, isEpisodeInTargetRange, parseSeriesInfo, sanitizeFolderSegment } from "./search/series.js";
+import { SeriesFolderStore } from "./storage/series-folders.js";
 import { OsKeychainSecretStore, type SecretStore } from "./security/keychain.js";
 import { redactString, redactUnknown } from "./security/redactor.js";
-import type { SearchAggregationResult } from "./types.js";
+import type {
+  Pan115QrRemoteAccess,
+  Pan115QrStatusSnapshot,
+  SearchAggregationResult
+} from "./types.js";
 import { createProxyAwareFetch } from "./utils/http.js";
 import {
   formatBaiduFallbackMarkdown,
@@ -38,6 +50,7 @@ export interface MediaFinderRuntime {
   pan115Adapter: Pan115OfflineAdapter;
   pan115AuthManager: Pan115QrAuthManager;
   baiduAdapter: BaiduNetdiskAdapter;
+  seriesFolderStore: SeriesFolderStore;
   secretStore: SecretStore;
   config: AppConfig;
 }
@@ -95,8 +108,24 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
   }
 
   function getActiveConfig(): AppConfig {
-    return deps.config ?? loadConfig();
+    if (!deps.config) return loadConfig();
+    if (!deps.config.dataDir) return deps.config;
+    const fileCfg = readRuntimeFileConfig(deps.config.dataDir);
+    const mergedCid = fileCfg.pan115DefaultCid ?? deps.config.pan115DefaultCid;
+    const mergedConfigured = fileCfg.pan115RootConfigured ?? deps.config.pan115RootConfigured;
+    const mergedLabel =
+      fileCfg.pan115DefaultFolderLabel ??
+      deps.config.pan115DefaultFolderLabel ??
+      (mergedCid === "0" ? "/" : undefined);
+    return {
+      ...deps.config,
+      pan115DefaultCid: mergedCid,
+      pan115RootConfigured: mergedConfigured,
+      pan115DefaultFolderLabel: mergedLabel
+    };
   }
+
+  const seriesFolderStore = new SeriesFolderStore(config.dataDir);
 
   const pan115Adapter = new Pan115OfflineAdapter({
     secretStore,
@@ -168,9 +197,193 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     return { ok: true, candidate: found };
   }
 
+  function is115AuthFailureCode(errorCode?: string): boolean {
+    return (
+      errorCode === "MISSING_CREDENTIALS" ||
+      errorCode === "COOKIE_EXPIRED" ||
+      errorCode === "INVALID_COOKIE" ||
+      errorCode === PAN115_AUTH_EXPIRED_CODE
+    );
+  }
+
+  type AutoQrResult =
+    | { ok: true; reused: boolean; snapshot: Pan115QrStatusSnapshot }
+    | { ok: false; error: string };
+
+  let autoQrInFlight: Promise<AutoQrResult> | null = null;
+  let autoQrInFlightRemote: Pan115QrRemoteAccess | null = null;
+
+  async function maybeAutoStart115QrLogin(
+    requestedRemoteAccess?: Pan115QrRemoteAccess
+  ): Promise<AutoQrResult> {
+    const targetRemote = requestedRemoteAccess ?? getActiveConfig().pan115DefaultRemoteAccess;
+    const isFreshActive = (snap: Pan115QrStatusSnapshot): boolean => {
+      if (!snap.active || (snap.status !== "waiting" && snap.status !== "scanned")) return false;
+      if (snap.remoteAccess !== targetRemote) return false;
+      if (!(snap.publicLoginUrl || snap.loginUrl)) return false;
+      if (snap.expiresAt) {
+        const expMs = Date.parse(snap.expiresAt);
+        if (Number.isFinite(expMs) && expMs <= Date.now()) return false;
+      }
+      return true;
+    };
+
+    const existing = pan115AuthManager.getStatus();
+    if (isFreshActive(existing)) {
+      return { ok: true, reused: true, snapshot: redactUnknown(existing) };
+    }
+
+    if (autoQrInFlight && autoQrInFlightRemote === targetRemote) {
+      return autoQrInFlight;
+    }
+
+    const startPromise: Promise<AutoQrResult> = (async () => {
+      try {
+        const again = pan115AuthManager.getStatus();
+        if (isFreshActive(again)) {
+          return { ok: true, reused: true, snapshot: redactUnknown(again) };
+        }
+        const started = await pan115AuthManager.startSession({
+          mode: "cookie",
+          app: "alipaymini",
+          remoteAccess: targetRemote,
+          openBrowser: false
+        });
+        return { ok: true, reused: false, snapshot: redactUnknown(started) };
+      } catch (err) {
+        return { ok: false, error: redactString((err as Error).message) };
+      }
+    })();
+
+    autoQrInFlight = startPromise;
+    autoQrInFlightRemote = targetRemote;
+    try {
+      return await startPromise;
+    } finally {
+      if (autoQrInFlight === startPromise) {
+        autoQrInFlight = null;
+        autoQrInFlightRemote = null;
+      }
+    }
+  }
+
+  function build115AuthResponse<T extends { ok: boolean; errorCode?: string; message: string }>(
+    safeResult: T,
+    qrResult: AutoQrResult
+  ) {
+    if (qrResult.ok) {
+      const snap = qrResult.snapshot;
+      const loginUrl = snap.publicLoginUrl ?? snap.loginUrl ?? "";
+      const modeLabel =
+        snap.remoteAccess === "tunnel" ? "手机远程 HTTPS 临时隧道" : "本机二维码网页";
+      const header = qrResult.reused
+        ? `### 🔐 115 尚未授权或会话已过期（已复用进行中的扫码链接）`
+        : `### 🔐 115 尚未授权或会话已过期（已自动生成扫码链接，未弹出浏览器）`;
+      const lines = [
+        header,
+        "",
+        `- **原因**：${safeResult.message}`,
+        `- **登录链接（${modeLabel}）**：${loginUrl || "(生成失败，请调用 start_115_qr_login)"}`,
+        `- **有效期至**：${snap.expiresAt ?? "5 分钟内"}`,
+        "",
+        "请直接点开上方链接用 **115 App** 扫码确认（凭证将直写系统钥匙串，不经聊天记录）；登录完成后直接回复我重试本次操作即可。",
+        "",
+        "```json",
+        JSON.stringify({ ...safeResult, qrLogin: snap }, null, 2),
+        "```"
+      ];
+      return {
+        isError: true,
+        content: [{ type: "text" as const, text: redactString(lines.join("\n")) }],
+        structuredContent: { ...safeResult, qrLogin: snap } as unknown as Record<string, unknown>
+      };
+    }
+
+    const fallbackPayload = {
+      ...safeResult,
+      autoQrError: qrResult.error
+    };
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text" as const,
+          text: redactString(
+            `${safeResult.message}\n\n（自动生成 115 二维码链接失败：${qrResult.error}；可手动调用 \`start_115_qr_login\`。）\n\n\`\`\`json\n${JSON.stringify(fallbackPayload, null, 2)}\n\`\`\``
+          )
+        }
+      ],
+      structuredContent: fallbackPayload as unknown as Record<string, unknown>
+    };
+  }
+
+  async function maybeRequire115DefaultFolderSetup(
+    explicitCidProvided: boolean,
+    requestedRemoteAccess?: Pan115QrRemoteAccess,
+    allowOpenApiBypass = false
+  ) {
+    const activeCfg = getActiveConfig();
+    if (explicitCidProvided || !activeCfg.dataDir || activeCfg.pan115RootConfigured) {
+      return null;
+    }
+
+    // Open API-only users can submit offline downloads without a Cookie session for listSubfolders
+    if (allowOpenApiBypass) {
+      const hasCookie = await pan115Adapter.hasCookieSession();
+      const hasOpenApi = Boolean(await secretStore.getSecret("PAN115_ACCESS_TOKEN"));
+      if (!hasCookie && hasOpenApi) {
+        return null;
+      }
+    }
+
+    const listed = await pan115Adapter.listSubfolders("0");
+    if (!listed.ok) {
+      if (is115AuthFailureCode(listed.errorCode)) {
+        const qrResult = await maybeAutoStart115QrLogin(requestedRemoteAccess);
+        return build115AuthResponse(
+          { ok: false, errorCode: listed.errorCode, message: listed.message },
+          qrResult
+        );
+      }
+      return {
+        isError: true,
+        content: [{ type: "text" as const, text: redactString(listed.message) }]
+      };
+    }
+
+    const rootFolders = listed.folders.slice(0, 20);
+    const payload = {
+      ok: false,
+      needsRootFolderSetup: true,
+      code: "NEEDS_DEFAULT_FOLDER_SETUP",
+      rootFolders,
+      message:
+        "首次转存到 115 前，请先选择默认存储根目录（仅询问一次，之后所有转存将自动落到该目录下，不再重复询问）。"
+    };
+    const folderLines = rootFolders.map((f) => `- \`${f.name}\` (cid: \`${f.cid}\`)`);
+    const md = [
+      "### 📂 首次使用：请选择 115 默认存储根目录（仅问这一次）",
+      "",
+      payload.message,
+      "",
+      ...(folderLines.length > 0 ? ["**您当前 115 根目录下的文件夹：**", ...folderLines, ""] : []),
+      "请通过选项选择已有目录、新建专属目录（如 `追剧` / `影视`），或选择保留网盘根目录（`cid=0`）。选完后将立即保存并自动继续刚才的转存。",
+      "",
+      "```json",
+      JSON.stringify(payload, null, 2),
+      "```"
+    ].join("\n");
+
+    return {
+      isError: false,
+      content: [{ type: "text" as const, text: redactString(md) }],
+      structuredContent: payload as unknown as Record<string, unknown>
+    };
+  }
+
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.0.0"
+    version: "1.1.0"
   });
 
   // Register MCP App interactive HTML resource (io.modelcontextprotocol/ui)
@@ -244,6 +457,20 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
       mediaType: z.enum(["movie", "tv", "anime", "documentary", "niche", "unknown"]).optional(),
       year: z.number().int().min(1900).max(2035).optional(),
       season: z.number().int().min(1).max(99).optional(),
+      episodeFrom: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional starting episode (inclusive) for incremental catch-up."),
+      episodeTo: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional ending episode (inclusive) for incremental catch-up."),
       preferredResolution: z.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: z.array(z.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
       maxResults: z.number().int().min(1).max(30).optional(),
@@ -256,7 +483,19 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           deps.config || deps.providers
             ? searchAggregator
             : new SearchAggregator(metadataService, buildProvidersFromConfig(activeCfg), pan115Inspector);
-        const result = await activeAggregator.search(args);
+        const result = await activeAggregator.search(args, {
+          lookupRememberedFolders: (metadata, intent) =>
+            seriesFolderStore.findAllForSeries({
+              externalId: metadata?.externalId,
+              seriesTitle: metadata?.title ?? intent.cleanedTitle,
+              aliases: [
+                intent.cleanedTitle,
+                ...(metadata?.originalTitle ? [metadata.originalTitle] : []),
+                ...(metadata?.aliases ?? [])
+              ]
+            }),
+          defaultRootLabel: activeCfg.pan115DefaultFolderLabel
+        });
         const safeResult = redactUnknown(result);
         lastSearchResult = safeResult;
         const markdown = redactString(formatCliMarkdownResults(safeResult));
@@ -434,7 +673,29 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         .optional()
         .describe("Candidate ID from the latest search_media_resources result."),
       extractCode: z.string().max(16).optional().describe("Optional 4-character 115 share access code."),
-      targetCid: z.string().optional().describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0).")
+      targetCid: z
+        .string()
+        .regex(/^\d+$/, "targetCid must contain digits only")
+        .optional()
+        .describe("115 destination folder cid (defaults to saved default root or 0)."),
+      episodeFrom: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional starting episode (inclusive) to selectively save only new episodes from a rolling share."),
+      episodeTo: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional ending episode (inclusive) for selective share transfer."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
@@ -475,12 +736,26 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           };
         }
 
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.targetCid?.trim()),
+          args.remoteAccess,
+          true
+        );
+        if (setupPrompt) return setupPrompt;
+
+        const activeCfg = getActiveConfig();
         const result = await pan115Adapter.saveShareLink({
           shareUrl,
           extractCode,
-          targetCid: args.targetCid
+          targetCid: args.targetCid ?? activeCfg.pan115DefaultCid,
+          episodeFrom: args.episodeFrom,
+          episodeTo: args.episodeTo
         });
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -497,6 +772,378 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             {
               type: "text",
               text: redactString(`115 share transfer error: ${(err as Error).message}`)
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Tool 3f: Batch Season Pack Transfer to One 115 Folder (REQ-15, REQ-16 — gated by PreToolUse force_ask)
+  server.tool(
+    "save_115_season_pack",
+    "Ensure/create a single 115 season folder and batch-transfer an organized season pack's share/offline links into that exact same cid. Accepts packId from the latest search_media_resources seasonGroups, candidateIndices, or explicit items. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
+    {
+      packId: z
+        .string()
+        .min(1)
+        .max(64)
+        .optional()
+        .describe("Season pack ID (e.g. 'season-01') from the latest search_media_resources seasonGroups."),
+      candidateIndices: z
+        .array(z.number().int().min(1).max(50))
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Optional explicit 1-based candidate indices from latest search_media_resources result."),
+      items: z
+        .array(
+          z.object({
+            url: z.string().min(1),
+            extractCode: z.string().max(16).optional(),
+            label: z.string().max(200).optional()
+          })
+        )
+        .min(1)
+        .max(20)
+        .optional()
+        .describe("Optional explicit share/offline items (survives worker restarts)."),
+      folderPath: z
+        .string()
+        .min(1)
+        .max(240)
+        .optional()
+        .describe("Destination 115 folder path (defaults to pack's recommendedFolderPath, e.g. '/三体/Season 01')."),
+      baseCid: z
+        .string()
+        .regex(/^\d+$/, "baseCid must contain digits only")
+        .optional()
+        .describe("Optional parent 115 folder cid (defaults to saved default root or 0)."),
+      existingTargetCid: z
+        .string()
+        .regex(/^\d+$/, "existingTargetCid must contain digits only")
+        .optional()
+        .describe("Optional existing 115 season folder cid to resume into directly without creating duplicates."),
+      episodeFrom: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional starting episode (inclusive) for selective catch-up transfer."),
+      episodeTo: z
+        .number()
+        .int()
+        .min(1)
+        .max(500)
+        .optional()
+        .describe("Optional ending episode (inclusive) for selective catch-up transfer."),
+      confirmedManualReview: z
+        .boolean()
+        .optional()
+        .describe("Confirm manual review for any magnet/ed2k items included in the season pack."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
+    },
+    async (args) => {
+      try {
+        let targetFolderPath = args.folderPath?.trim();
+        let targetCidOverride = args.existingTargetCid?.trim();
+        let effectiveEpisodeFrom = args.episodeFrom;
+        let effectiveEpisodeTo = args.episodeTo;
+        let matchedSeasonNumber = lastSearchResult?.intent.season ?? 1;
+        const resolvedItems: Array<{ candidateIndex?: number; label?: string; url: string; extractCode?: string }> = [];
+
+        if (args.items && args.items.length > 0) {
+          for (const item of args.items) {
+            const trimmedUrl = item.url.trim();
+            const normUrl = normalizeUrlForDedup(trimmedUrl);
+            const cachedMatch = lastSearchResult?.candidates.find(
+              (c) => normalizeUrlForDedup(c.url) === normUrl
+            );
+            if (cachedMatch?.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `链接 #${cachedMatch.index} 被标记为高风险，已阻止批量转存。`
+                  }
+                ]
+              };
+            }
+            const sourceType = detectSourceType(trimmedUrl);
+            if (sourceType === "baidu" || sourceType === "quark") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `检测到非 115 渠道链接（来源：${sourceType}），save_115_season_pack 仅支持 115 分享或磁力/电驴/直链离线资源。`
+                  }
+                ]
+              };
+            }
+            const risk = assessCandidateRisk(
+              {
+                provider: "manual",
+                title: item.label ?? cachedMatch?.title ?? "",
+                url: trimmedUrl,
+                extractCode: item.extractCode
+              },
+              sourceType
+            );
+            if (risk.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `检测到高风险链接（${risk.riskReasons.join("；")}），已阻止批量转存。`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cachedMatch?.index,
+              url: trimmedUrl,
+              extractCode: item.extractCode,
+              label: item.label
+            });
+          }
+          if (!targetFolderPath) {
+            const rawFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
+            targetFolderPath = `/${sanitizeFolderSegment(rawFallback || "StarfireSeries", "StarfireSeries")}`;
+          }
+        } else if (args.packId) {
+          const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === args.packId);
+          if (!pack || !lastSearchResult) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `未在最近检索结果中找到打包方案 \`${args.packId}\`（可能已重启或未检索）。请重新调用 search_media_resources 或直接传入 items。`
+                }
+              ]
+            };
+          }
+          targetFolderPath = targetFolderPath || pack.recommendedFolderPath;
+          targetCidOverride = targetCidOverride || pack.existingTargetCid;
+          effectiveEpisodeFrom = effectiveEpisodeFrom ?? pack.episodeFrom;
+          effectiveEpisodeTo = effectiveEpisodeTo ?? pack.episodeTo;
+          matchedSeasonNumber = pack.seasonNumber;
+          for (const idx of pack.candidateIndices) {
+            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+            if (!cand) continue;
+            if (cand.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `打包方案 \`${args.packId}\` 中的候选 #${idx} 被标记为高风险，已阻止自动批量转存。`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cand.index,
+              label: cand.title,
+              url: cand.url,
+              extractCode: cand.extractCode
+            });
+          }
+        } else if (args.candidateIndices && args.candidateIndices.length > 0) {
+          if (!lastSearchResult || lastSearchResult.candidates.length === 0) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: "当前会话没有可用的最近检索缓存，请重新调用 search_media_resources 或直接传入 items。"
+                }
+              ]
+            };
+          }
+          for (const idx of args.candidateIndices) {
+            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+            if (!cand) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: `未在最近检索结果中找到候选编号 #${idx}。` }]
+              };
+            }
+            if (cand.riskLevel === "high") {
+              return {
+                isError: true,
+                content: [
+                  { type: "text", text: `候选 #${idx} 风险等级为高，已拒绝批量转存。` }
+                ]
+              };
+            }
+            if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `候选 #${idx} 来源为 ${cand.sourceType}，不支持转存到 115 目录。`
+                  }
+                ]
+              };
+            }
+            resolvedItems.push({
+              candidateIndex: cand.index,
+              label: cand.title,
+              url: cand.url,
+              extractCode: cand.extractCode
+            });
+          }
+          if (!targetFolderPath) {
+            const rawTitle = lastSearchResult.metadata?.title ?? lastSearchResult.intent.cleanedTitle;
+            targetFolderPath = `/${sanitizeFolderSegment(rawTitle || "StarfireSeries", "StarfireSeries")}`;
+          }
+        }
+
+        if (resolvedItems.length === 0 || !targetFolderPath) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "请提供 packId（例如 'season-01'）、candidateIndices 或显式 items。"
+              }
+            ]
+          };
+        }
+
+        const activeCfg = getActiveConfig();
+        const meta = lastSearchResult?.metadata;
+        const seriesTitleForMemory =
+          meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? targetFolderPath.split("/").filter(Boolean)[0] ?? "";
+        const seriesAliases = Array.from(
+          new Set(
+            [
+              ...(meta?.originalTitle ? [meta.originalTitle] : []),
+              ...(meta?.aliases ?? []),
+              ...(lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : [])
+            ].filter(Boolean)
+          )
+        );
+
+        // Also check SeriesFolderStore if caller didn't supply targetCidOverride
+        const matchedRemembered = seriesTitleForMemory
+          ? seriesFolderStore.find({
+              externalId: meta?.externalId,
+              seriesTitle: seriesTitleForMemory,
+              aliases: seriesAliases,
+              seasonNumber: matchedSeasonNumber
+            })
+          : undefined;
+        if (!targetCidOverride && matchedRemembered) {
+          targetCidOverride = matchedRemembered.targetCid;
+        }
+
+        // Only require one-time root folder selection when we have neither explicit cid nor remembered folder
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.baseCid?.trim() || targetCidOverride),
+          args.remoteAccess
+        );
+        if (setupPrompt) return setupPrompt;
+
+        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
+        // Strip leading configured root label when saving relative to effectiveBaseCid to prevent double-nesting
+        let relativeFolderPath = targetFolderPath;
+        if (
+          effectiveBaseCid === activeCfg.pan115DefaultCid &&
+          activeCfg.pan115DefaultCid !== "0" &&
+          activeCfg.pan115DefaultFolderLabel
+        ) {
+          const cleanRoot = `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`;
+          const cleanTarget = `/${targetFolderPath.trim().replace(/^\/+|\/+$/g, "")}`;
+          if (cleanRoot !== "/" && cleanTarget.startsWith(`${cleanRoot}/`)) {
+            relativeFolderPath = cleanTarget.slice(cleanRoot.length);
+          }
+        }
+
+        const result = await pan115Adapter.saveSeasonPack({
+          folderPath: relativeFolderPath,
+          baseCid: effectiveBaseCid,
+          targetCidOverride,
+          segmentAliases: [seriesAliases, []],
+          episodeFrom: effectiveEpisodeFrom,
+          episodeTo: effectiveEpisodeTo,
+          items: resolvedItems,
+          confirmedManualReview: args.confirmedManualReview
+        });
+        const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
+
+        if (safeResult.staleCidForgotten) {
+          seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
+        }
+        if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+          const savedEpisodes = new Set<number>();
+          for (const item of safeResult.itemResults) {
+            if (!item.ok) continue;
+            const textSources = [item.label ?? "", ...(item.itemNames ?? [])];
+            for (const txt of textSources) {
+              if (!txt) continue;
+              const parsedEps = parseSeriesInfo(txt).episodes;
+              for (const ep of parsedEps) {
+                if (
+                  (effectiveEpisodeFrom === undefined && effectiveEpisodeTo === undefined) ||
+                  isEpisodeInTargetRange(ep, effectiveEpisodeFrom, effectiveEpisodeTo)
+                ) {
+                  savedEpisodes.add(ep);
+                }
+              }
+            }
+          }
+          const persistedRelPath =
+            safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
+              ? matchedRemembered.relativeFolderPath
+              : safeResult.folderPath;
+          const persistedDisplayPath =
+            safeResult.reusedExistingCid && matchedRemembered?.folderPath
+              ? matchedRemembered.folderPath
+              : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+          seriesFolderStore.remember({
+            externalId: meta?.externalId,
+            seriesTitle: seriesTitleForMemory,
+            aliases: seriesAliases,
+            seasonNumber: matchedSeasonNumber,
+            baseCid: effectiveBaseCid,
+            targetCid: safeResult.targetCid,
+            folderPath: persistedDisplayPath,
+            relativeFolderPath: persistedRelPath,
+            transferredEpisodes: Array.from(savedEpisodes)
+          });
+        }
+
+        return {
+          isError: !safeResult.ok,
+          content: [
+            {
+              type: "text",
+              text: redactString(JSON.stringify(safeResult, null, 2))
+            }
+          ],
+          structuredContent: safeResult as unknown as Record<string, unknown>
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: redactString(`115 season pack transfer error: ${(err as Error).message}`)
             }
           ]
         };
@@ -528,11 +1175,19 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         .max(32)
         .optional()
         .describe("Candidate ID from the latest search_media_resources result."),
-      targetCid: z.string().optional().describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0)."),
+      targetCid: z
+        .string()
+        .regex(/^\d+$/, "targetCid must contain digits only")
+        .optional()
+        .describe("115 destination folder cid (defaults to PAN115_DEFAULT_CID or 0)."),
       confirmedManualReview: z
         .boolean()
         .optional()
-        .describe("Confirm that the user visually verified candidate filename/size/risk before submitting.")
+        .describe("Confirm that the user visually verified candidate filename/size/risk before submitting."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
@@ -597,12 +1252,24 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           };
         }
 
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(
+          Boolean(args.targetCid?.trim()),
+          args.remoteAccess,
+          true
+        );
+        if (setupPrompt) return setupPrompt;
+
+        const activeCfg = getActiveConfig();
         const result = await pan115Adapter.addOfflineTasks({
           urls,
-          targetCid: args.targetCid,
+          targetCid: args.targetCid ?? activeCfg.pan115DefaultCid,
           confirmedManualReview: args.confirmedManualReview
         });
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -631,12 +1298,20 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     "list_115_offline_tasks",
     "List recent 115 offline download tasks and their download progress.",
     {
-      page: z.number().int().min(1).max(20).optional().describe("Page number (default 1).")
+      page: z.number().int().min(1).max(20).optional().describe("Page number (default 1)."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
         const result = await pan115Adapter.listOfflineTasks(args.page ?? 1);
         const safeResult = redactUnknown(result);
+        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeResult, qrResult);
+        }
         return {
           isError: !safeResult.ok,
           content: [
@@ -653,6 +1328,192 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             {
               type: "text",
               text: redactString(`115 task list error: ${(err as Error).message}`)
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  // Tool 3g: List 115 Cloud Drive Folders (read-only) (REQ-19)
+  server.tool(
+    "list_115_folders",
+    "List real subfolders inside the user's 115 cloud drive (defaults to root cid=0) and report the saved default root folder. Auto-returns a QR login URL (openBrowser: false) if unauthenticated.",
+    {
+      parentCid: z
+        .string()
+        .regex(/^\d+$/, "parentCid must contain digits only")
+        .optional()
+        .describe("Parent folder cid (defaults to '0')."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL.")
+    },
+    async (args) => {
+      try {
+        const listed = await pan115Adapter.listSubfolders(args.parentCid ?? "0");
+        const safeListed = redactUnknown(listed);
+        if (!safeListed.ok && is115AuthFailureCode(safeListed.errorCode)) {
+          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+          return build115AuthResponse(safeListed, qrResult);
+        }
+        const activeCfg = getActiveConfig();
+        const payload = {
+          ...safeListed,
+          defaultFolder: {
+            configured: activeCfg.pan115RootConfigured,
+            cid: activeCfg.pan115DefaultCid,
+            label: activeCfg.pan115DefaultFolderLabel ?? "/"
+          }
+        };
+        return {
+          isError: !safeListed.ok,
+          content: [{ type: "text", text: redactString(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload as unknown as Record<string, unknown>
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: redactString(`115 folder list error: ${(err as Error).message}`) }]
+        };
+      }
+    }
+  );
+
+  // Tool 3h: Persist One-Time 115 Default Root Folder (REQ-19)
+  server.tool(
+    "set_115_default_folder",
+    "Persist the user's chosen 115 default root folder (existing cid OR create a dedicated folder name) in non-secret config.json so future transfers land there silently without re-asking.",
+    {
+      cid: z
+        .string()
+        .regex(/^\d+$/, "cid must contain digits only")
+        .optional()
+        .describe("Existing 115 folder cid to use as default root ('0' for drive root)."),
+      folderLabel: z
+        .string()
+        .max(120)
+        .optional()
+        .describe("Human-readable label for the selected folder (e.g. '/追剧' or '/电影')."),
+      createFolderName: z
+        .string()
+        .min(1)
+        .max(80)
+        .optional()
+        .describe("Optional new folder name to create/reuse under parentCid and set as default root."),
+      parentCid: z
+        .string()
+        .regex(/^\d+$/, "parentCid must contain digits only")
+        .optional()
+        .describe("Parent folder cid when creating createFolderName (default '0')."),
+      remoteAccess: z
+        .enum(["local", "tunnel"])
+        .optional()
+        .describe("If 115 auth is missing/expired when creating a folder, choose 'local' or 'tunnel' for auto-QR.")
+    },
+    async (args) => {
+      try {
+        const activeCfg = getActiveConfig();
+        if (!activeCfg.dataDir) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "当前未配置数据目录（PLUGIN_DATA / STARFIRE_DATA_DIR），无法持久化默认 115 目录偏好。"
+              }
+            ]
+          };
+        }
+
+        let targetCid = args.cid?.trim();
+        let label = args.folderLabel?.trim();
+
+        if (label && redactString(label) !== label) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "拒绝保存：folderLabel 包含疑似敏感凭证信息。" }]
+          };
+        }
+
+        if (args.createFolderName !== undefined) {
+          const rawName = args.createFolderName.trim();
+          if (rawName.includes("/") || rawName.includes("\\")) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "createFolderName 仅支持单个文件夹名称，不允许包含 `/` 或 `\\`。" }]
+            };
+          }
+          if (redactString(rawName) !== rawName) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "拒绝创建：createFolderName 包含疑似敏感凭证信息。" }]
+            };
+          }
+          const safeFolderName = sanitize115FolderName(rawName);
+          if (!safeFolderName) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: `无效的文件夹名称：${rawName}` }]
+            };
+          }
+          const ensured = await pan115Adapter.ensureFolderPath(
+            safeFolderName,
+            args.parentCid ?? "0"
+          );
+          const safeEnsured = redactUnknown(ensured);
+          if (!safeEnsured.ok) {
+            if (is115AuthFailureCode(safeEnsured.errorCode)) {
+              const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+              return build115AuthResponse(safeEnsured, qrResult);
+            }
+            return {
+              isError: true,
+              content: [{ type: "text", text: redactString(safeEnsured.message) }]
+            };
+          }
+          targetCid = safeEnsured.targetCid;
+          label = label || safeEnsured.normalizedPath;
+        }
+
+        if (!targetCid || !/^\d+$/.test(targetCid)) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "请提供有效的数字目录 cid，或提供 createFolderName 创建新目录。"
+              }
+            ]
+          };
+        }
+
+        const finalLabel = label || (targetCid === "0" ? "/" : `cid:${targetCid}`);
+        updateRuntimeFileConfig(activeCfg.dataDir, {
+          pan115RootConfigured: true,
+          pan115DefaultCid: targetCid,
+          pan115DefaultFolderLabel: finalLabel
+        });
+
+        const payload = {
+          ok: true,
+          pan115RootConfigured: true,
+          pan115DefaultCid: targetCid,
+          pan115DefaultFolderLabel: finalLabel,
+          message: `已永久保存 115 默认存储根目录：${finalLabel} (cid=${targetCid})。后续转存将直接存入该目录，不再重复询问。`
+        };
+        return {
+          content: [{ type: "text", text: redactString(JSON.stringify(payload, null, 2)) }],
+          structuredContent: payload as unknown as Record<string, unknown>
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: redactString(`Failed to save 115 default folder: ${(err as Error).message}`)
             }
           ]
         };
@@ -794,6 +1655,11 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           cookieConfigured: secretStatus.PAN115_COOKIE.configured,
           openApiConfigured: secretStatus.PAN115_ACCESS_TOKEN.configured,
           qrLoginSession: pan115AuthManager.getStatus().status
+        },
+        pan115Storage: {
+          rootConfigured: activeCfg.pan115RootConfigured,
+          defaultCid: activeCfg.pan115DefaultCid,
+          defaultFolderLabel: activeCfg.pan115DefaultFolderLabel ?? "/"
         }
       };
       return {
@@ -814,6 +1680,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     pan115Adapter,
     pan115AuthManager,
     baiduAdapter,
+    seriesFolderStore,
     secretStore,
     config
   };

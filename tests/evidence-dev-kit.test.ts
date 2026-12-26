@@ -232,8 +232,22 @@ describe("REQ-08: Reusable Evidence-Driven Dev Kit (kits/evidence-dev-kit)", () 
 
       expect(existsSync(join(newRepo, ".agents/plugins.json"))).toBe(true);
       expect(existsSync(join(newRepo, "kits/evidence-dev-kit/plugin.json"))).toBe(true);
+      expect(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-config.mjs"))).toBe(true);
+      expect(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-proxy.mjs"))).toBe(true);
+      expect(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-sandbox.mjs"))).toBe(true);
+      expect(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-watch.mjs"))).toBe(true);
+      expect(existsSync(join(newRepo, "kits/evidence-dev-kit/scripts/hot-reload-agy.mjs"))).toBe(true);
+      expect(existsSync(join(newRepo, "dev-hot-reload.json"))).toBe(true);
       expect(existsSync(join(newRepo, "docs/SPEC.md"))).toBe(true);
       expect(existsSync(join(newRepo, "docs/RTM.md"))).toBe(true);
+
+      const hotReloadCfg = JSON.parse(readFileSync(join(newRepo, "dev-hot-reload.json"), "utf8")) as {
+        pluginName: string;
+        pluginDir: string;
+        mcpTargetScript: string;
+      };
+      expect(hotReloadCfg.pluginDir).toBe(`plugins/${hotReloadCfg.pluginName}`);
+      expect(hotReloadCfg.mcpTargetScript).toBe("scripts/mcp-server.mjs");
 
       const pluginsCfg = JSON.parse(readFileSync(join(newRepo, ".agents/plugins.json"), "utf8"));
       expect(pluginsCfg).toEqual({
