@@ -15,6 +15,7 @@ import { MetadataService } from "./metadata/service.js";
 import { TmdbClient, type FetchLike } from "./metadata/tmdb.js";
 import { SearchAggregator } from "./search/aggregator.js";
 import { assessCandidateRisk, normalizeUrlForDedup } from "./search/filter.js";
+import { ManagedPanSouProvider, ManagedPanSouRunner } from "./search/managed-pansou.js";
 import { DemoFixtureProvider, detectSourceType, PanSouProvider, type SearchProvider } from "./search/pansou.js";
 import { buildDisplayFolderPath, isEpisodeInTargetRange, parseSeriesInfo, sanitizeFolderSegment } from "./search/series.js";
 import { SeriesFolderStore } from "./storage/series-folders.js";
@@ -39,6 +40,7 @@ export interface MediaFinderServerDeps {
   secretStore?: SecretStore;
   fetchImpl?: FetchLike;
   providers?: SearchProvider[];
+  managedPanSouRunner?: ManagedPanSouRunner;
   openBrowserImpl?: (url: string) => Promise<boolean>;
   startTunnelImpl?: TunnelStarter;
 }
@@ -47,6 +49,7 @@ export interface MediaFinderRuntime {
   server: McpServer;
   metadataService: MetadataService;
   searchAggregator: SearchAggregator;
+  managedPanSouRunner: ManagedPanSouRunner;
   pan115Adapter: Pan115OfflineAdapter;
   pan115AuthManager: Pan115QrAuthManager;
   baiduAdapter: BaiduNetdiskAdapter;
@@ -82,10 +85,23 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
   const metadataService = new MetadataService(tmdb, bangumi, niche);
 
+  const managedPanSouRunner =
+    deps.managedPanSouRunner ?? new ManagedPanSouRunner({ config, fetchImpl });
+
   function buildProvidersFromConfig(cfg: AppConfig): SearchProvider[] {
     if (deps.providers) return deps.providers;
+    if (cfg.pansouMode === "demo") {
+      return [new DemoFixtureProvider()];
+    }
     const configured: SearchProvider[] = [];
-    if (cfg.pansouBaseUrl) {
+    if (cfg.pansouMode === "managed") {
+      configured.push(
+        new ManagedPanSouProvider(managedPanSouRunner, {
+          timeoutMs: cfg.pansouTimeoutMs,
+          configOverride: cfg
+        })
+      );
+    } else if (cfg.pansouBaseUrl) {
       configured.push(
         new PanSouProvider({
           baseUrl: cfg.pansouBaseUrl,
@@ -119,6 +135,16 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
       (mergedCid === "0" ? "/" : undefined);
     return {
       ...deps.config,
+      pansouMode: fileCfg.pansouMode ?? deps.config.pansouMode,
+      pansouBaseUrl: fileCfg.pansouBaseUrl ?? deps.config.pansouBaseUrl,
+      pansouBinaryPath: fileCfg.pansouBinaryPath ?? deps.config.pansouBinaryPath,
+      pansouReleaseRepo: fileCfg.pansouReleaseRepo ?? deps.config.pansouReleaseRepo,
+      pansouReleaseTag: fileCfg.pansouReleaseTag ?? deps.config.pansouReleaseTag,
+      pansouTimeoutMs: fileCfg.pansouTimeoutMs ?? deps.config.pansouTimeoutMs,
+      pansouIdleTtlMs: fileCfg.pansouIdleTtlMs ?? deps.config.pansouIdleTtlMs,
+      pansouEnabledPlugins: fileCfg.pansouEnabledPlugins ?? deps.config.pansouEnabledPlugins,
+      pansouProxy: fileCfg.pansouProxy ?? deps.config.pansouProxy,
+      customSearchProviders: fileCfg.customSearchProviders ?? deps.config.customSearchProviders,
       pan115DefaultCid: mergedCid,
       pan115RootConfigured: mergedConfigured,
       pan115DefaultFolderLabel: mergedLabel
@@ -1645,9 +1671,14 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         keychainService: activeCfg.keychainServiceName,
         credentials: secretStatus,
         providers: {
-          pansouConfigured: Boolean(activeCfg.pansouBaseUrl),
+          pansouMode: activeCfg.pansouMode,
+          pansouConfigured:
+            activeCfg.pansouMode === "managed" ||
+            Boolean(activeCfg.pansouBaseUrl) ||
+            activeCfg.customSearchProviders.length > 0,
           pansouBaseUrl: activeCfg.pansouBaseUrl ?? null,
-          usingDemoMode: !activeCfg.pansouBaseUrl && activeCfg.customSearchProviders.length === 0,
+          usingDemoMode: activeCfg.pansouMode === "demo",
+          managedPanSou: managedPanSouRunner.getStatus(activeCfg),
           nicheProviderEnabled: config.enableNicheProvider,
           bangumiUserAgent: config.bangumiUserAgent
         },
@@ -1677,6 +1708,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     server,
     metadataService,
     searchAggregator,
+    managedPanSouRunner,
     pan115Adapter,
     pan115AuthManager,
     baiduAdapter,

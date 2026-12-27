@@ -4,7 +4,7 @@ import { createMediaFinderServer } from "./server.js";
 import { redactString } from "./security/redactor.js";
 
 async function main(): Promise<void> {
-  const { server, pan115AuthManager } = createMediaFinderServer();
+  const { server, pan115AuthManager, managedPanSouRunner } = createMediaFinderServer();
   let shuttingDown = false;
 
   const shutdown = async (exitCode?: number): Promise<void> => {
@@ -12,7 +12,10 @@ async function main(): Promise<void> {
     shuttingDown = true;
     try {
       await Promise.race([
-        pan115AuthManager.closeActiveSession(),
+        Promise.allSettled([
+          pan115AuthManager.closeActiveSession(),
+          managedPanSouRunner.stop()
+        ]),
         new Promise<void>((resolve) => {
           const t = setTimeout(resolve, 3000);
           t.unref();

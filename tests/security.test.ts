@@ -43,6 +43,13 @@ describe("REQ-06: Credential isolation, redaction & SSRF protection", () => {
 
     // Lowercase uid triplet, JSON-encoded 115 cookie objects, and Starfire JSON secret keys must all be redacted
     expect(redactString("uid=12345678_A1_1798276256")).toBe("uid=[REDACTED]");
+    // L5: socks5 / socks5h proxy userinfo passwords redacted
+    expect(redactString("proxy=socks5://alice:topsecretpass@127.0.0.1:1080")).toBe(
+      "proxy=socks5://alice:[REDACTED]@127.0.0.1:1080"
+    );
+    expect(redactString("proxy=socks5h://bob:s3cr3t@proxy.local:1080")).toBe(
+      "proxy=socks5h://bob:[REDACTED]@proxy.local:1080"
+    );
 
     const json115Obj = redactUnknown({
       cookie: {
@@ -89,8 +96,16 @@ describe("REQ-06: Credential isolation, redaction & SSRF protection", () => {
     expect(isPrivateIpOrLoopbackHost("192.168.1.10")).toBe(true);
     expect(isPrivateIpOrLoopbackHost("::1")).toBe(true);
     expect(isPrivateIpOrLoopbackHost("metadata.google.internal")).toBe(true);
+    // M2: trailing dots, IPv4-mapped IPv6 hex form, and AWS ECS metadata 169.254.170.2
+    expect(isPrivateIpOrLoopbackHost("metadata.google.internal.")).toBe(true);
+    expect(isPrivateIpOrLoopbackHost("[::ffff:a9fe:a9fe]")).toBe(true);
+    expect(isPrivateIpOrLoopbackHost("[::ffff:169.254.169.254]")).toBe(true);
+    expect(isPrivateIpOrLoopbackHost("169.254.170.2")).toBe(true);
 
     expect(() => assertSafeOutboundUrl("https://169.254.169.254/latest/meta-data")).toThrow(/SSRF Guard/);
+    expect(() => assertSafeOutboundUrl("https://metadata.google.internal./computeMetadata")).toThrow(/SSRF Guard/);
+    expect(() => assertSafeOutboundUrl("https://[::ffff:169.254.169.254]/latest/meta-data")).toThrow(/SSRF Guard/);
+    expect(() => assertSafeOutboundUrl("https://user:pass@api.themoviedb.org/3/search/movie")).toThrow(/embedded credentials/);
     expect(() => assertSafeOutboundUrl("http://api.themoviedb.org/3/search/movie")).toThrow(/non-HTTPS/);
     expect(() => assertSafeOutboundUrl("https://evil.example.com/steal")).toThrow(/unallowlisted/);
 

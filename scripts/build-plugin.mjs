@@ -36,7 +36,14 @@ await build({
   outfile: resolve(PLUGIN_SCRIPTS_DIR, "secrets-cli.mjs")
 });
 
+await build({
+  ...commonOptions,
+  entryPoints: [resolve(ROOT, "src/cli/pansou.ts")],
+  outfile: resolve(PLUGIN_SCRIPTS_DIR, "pansou-cli.mjs")
+});
+
 chmodSync(resolve(PLUGIN_SCRIPTS_DIR, "mcp-server.mjs"), 0o755);
 chmodSync(resolve(PLUGIN_SCRIPTS_DIR, "secrets-cli.mjs"), 0o755);
+chmodSync(resolve(PLUGIN_SCRIPTS_DIR, "pansou-cli.mjs"), 0o755);
 
 console.log("[build-plugin] Bundled self-contained scripts into", PLUGIN_SCRIPTS_DIR);

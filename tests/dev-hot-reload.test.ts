@@ -247,6 +247,7 @@ describe("REQ-10: Zero-Restart Developer Mode (Hot-Reloading Stdio Proxy & Dev S
 
     const searchOut = execFileSync(process.execPath, [DEV_TRY_SCRIPT, "search", "沙丘2 2024 4K"], {
       cwd: ROOT,
+      env: { ...process.env, STARFIRE_PANSOU_MODE: "demo" },
       encoding: "utf8"
     });
     expect(searchOut).toContain("沙丘2");

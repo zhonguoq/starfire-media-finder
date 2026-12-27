@@ -69,7 +69,7 @@ const REDACTION_RULES: RedactionRule[] = [
   },
   {
     name: "url_userinfo_password",
-    pattern: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
+    pattern: /((?:https?|socks5h?):\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
     replacement: `$1${REDACTED}$3`
   },
   {

@@ -45,5 +45,11 @@ Do **not** invoke any `media-finder` MCP tool if the user is asking about code, 
      - **115 Offline Download**: For `magnet` / `ed2k` / direct URLs, call `add_115_offline_task({ candidateIndex, confirmedManualReview: true })` only after user selection and risk display. Use `list_115_offline_tasks` to inspect progress. If `40140116` is returned, display the returned QR login URL + `115.com/?mode=device_manage` guidance and remind the user of the 2-Refresh-Token limit.
      - **Baidu Netdisk Transfer**: Call `transfer_to_baidu({ candidateIndex })` only after explicit user selection. On captcha/risk control degradation, display the copyable fallback card immediately without retrying.
 
-5. **Credential Diagnostics**:
+5. **Credential Diagnostics & Built-In On-Demand PanSou CLI**:
+   - Real resource search works **out of the box with zero Docker** via the built-in on-demand PanSou CLI (`scripts/pansou-cli.mjs`): it lazily downloads & SHA-256 verifies the platform binary on first search, listens strictly on `127.0.0.1`, inherits system proxy, and exits cleanly when idle.
+   - Standalone CLI commands (usable directly by user or agent when diagnosing/updating search sources):
+     - `node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs status --json`
+     - `node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs doctor --json`
+     - `node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs update`
+     - `node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs search "<keyword>" --json`
    - If an adapter reports missing credentials, call `check_adapter_status` to show which OS Keychain entries are configured. For 115, prefer `start_115_qr_login`; for other keys (TMDB/Bangumi/Baidu), guide the user to run `node ~/.gemini/config/plugins/starfire-media-finder/scripts/secrets-cli.mjs set <KEY>`. Never ask the user to paste `BDUSS`, `STOKEN`, `PAN115_COOKIE`, or `refresh_token` directly into chat.

@@ -9,6 +9,84 @@ import { stdin as input, stdout as output } from "node:process";
 // src/config.ts
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+// src/security/ssrf.ts
+import { isIP } from "node:net";
+function normalizeHostForCheck(hostname) {
+  return hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+}
+function isCloudMetadataHost(hostname) {
+  const clean = normalizeHostForCheck(hostname);
+  if (!clean) return false;
+  if (clean === "metadata.google.internal" || clean === "metadata") return true;
+  const ipVersion = isIP(clean);
+  if (ipVersion === 4) {
+    const [a, b] = clean.split(".").map(Number);
+    return a === 169 && b === 254;
+  }
+  if (ipVersion === 6 && clean.startsWith("::ffff:")) {
+    const mapped = clean.slice("::ffff:".length);
+    if (mapped.includes(".")) {
+      return isCloudMetadataHost(mapped);
+    }
+    const parts = mapped.split(":");
+    if (parts.length === 2) {
+      const hi = Number.parseInt(parts[0], 16);
+      const lo = Number.parseInt(parts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return (hi >> 8 & 255) === 169 && (hi & 255) === 254;
+      }
+    }
+  }
+  return false;
+}
+
+// src/config.ts
+var ALLOWED_PROXY_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:", "socks5:", "socks5h:"]);
+var RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var RELEASE_TAG_RE = /^[A-Za-z0-9._-]+$/;
+var PLUGIN_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function isValidReleaseRepo(raw) {
+  const trimmed = raw?.trim() ?? "";
+  if (!RELEASE_REPO_RE.test(trimmed)) return false;
+  const parts = trimmed.split("/");
+  return parts.length === 2 && parts.every((seg) => seg !== "." && seg !== ".." && !seg.includes(".."));
+}
+function isValidReleaseTag(raw) {
+  const trimmed = raw?.trim() ?? "";
+  if (!RELEASE_TAG_RE.test(trimmed)) return false;
+  return trimmed !== "." && trimmed !== ".." && !trimmed.includes("..");
+}
+function sanitizePanSouProxyUrl(raw) {
+  const trimmed = raw?.trim();
+  if (!trimmed) return void 0;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) return void 0;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!host || isCloudMetadataHost(host)) return void 0;
+    return parsed.toString();
+  } catch {
+    return void 0;
+  }
+}
+function parsePanSouMode(raw) {
+  if (typeof raw !== "string") return void 0;
+  const v = raw.trim().toLowerCase();
+  if (v === "managed" || v === "remote" || v === "demo") return v;
+  return void 0;
+}
+function sanitizeEnabledPlugins(raw) {
+  if (typeof raw === "string") {
+    const items = raw.split(",").map((s) => s.trim()).filter((s) => PLUGIN_NAME_RE.test(s));
+    return items.length > 0 ? items : void 0;
+  }
+  if (Array.isArray(raw)) {
+    const items = raw.filter((x) => typeof x === "string").map((s) => s.trim()).filter((s) => PLUGIN_NAME_RE.test(s));
+    return items.length > 0 ? items : void 0;
+  }
+  return void 0;
+}
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
@@ -24,7 +102,14 @@ function readRuntimeFileConfig(dataDir) {
     const raw = JSON.parse(readFileSync(filePath, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     return {
+      pansouMode: parsePanSouMode(raw.pansouMode),
       pansouBaseUrl: typeof raw.pansouBaseUrl === "string" ? raw.pansouBaseUrl.trim() || void 0 : void 0,
+      pansouBinaryPath: typeof raw.pansouBinaryPath === "string" ? raw.pansouBinaryPath.trim() || void 0 : void 0,
+      pansouReleaseRepo: typeof raw.pansouReleaseRepo === "string" && isValidReleaseRepo(raw.pansouReleaseRepo) ? raw.pansouReleaseRepo.trim() : void 0,
+      pansouReleaseTag: typeof raw.pansouReleaseTag === "string" && isValidReleaseTag(raw.pansouReleaseTag) ? raw.pansouReleaseTag.trim() : void 0,
+      pansouIdleTtlMs: typeof raw.pansouIdleTtlMs === "number" && Number.isFinite(raw.pansouIdleTtlMs) && raw.pansouIdleTtlMs >= 0 ? raw.pansouIdleTtlMs : void 0,
+      pansouEnabledPlugins: sanitizeEnabledPlugins(raw.pansouEnabledPlugins),
+      pansouProxy: typeof raw.pansouProxy === "string" ? sanitizePanSouProxyUrl(raw.pansouProxy) : void 0,
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
@@ -55,9 +140,32 @@ function loadConfig(env = process.env) {
   const pan115RootConfigured = envCidValid || fileCfg.pan115RootConfigured === true;
   const envOverridesFileCid = envCidValid && fileCfg.pan115DefaultCid !== void 0 && envDefaultCid !== fileCfg.pan115DefaultCid;
   const pan115DefaultFolderLabel = envOverridesFileCid ? pan115DefaultCid === "0" ? "/" : void 0 : fileCfg.pan115DefaultFolderLabel || (pan115DefaultCid === "0" ? "/" : void 0);
+  const pansouBaseUrl = env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0;
+  const explicitMode = parsePanSouMode(env.STARFIRE_PANSOU_MODE) ?? fileCfg.pansouMode;
+  const pansouMode = explicitMode ?? (pansouBaseUrl || customSearchProviders.length > 0 ? "remote" : "managed");
+  const envReleaseRepo = env.STARFIRE_PANSOU_RELEASE_REPO?.trim();
+  const pansouReleaseRepo = envReleaseRepo && isValidReleaseRepo(envReleaseRepo) ? envReleaseRepo : fileCfg.pansouReleaseRepo ?? "zhonguoq/starfire-media-finder";
+  const envReleaseTag = env.STARFIRE_PANSOU_RELEASE_TAG?.trim();
+  const pansouReleaseTag = envReleaseTag && isValidReleaseTag(envReleaseTag) ? envReleaseTag : fileCfg.pansouReleaseTag ?? "pansou-bin-latest";
+  const rawEnvIdleTtl = env.STARFIRE_PANSOU_IDLE_TTL_MS?.trim();
+  const envIdleTtl = rawEnvIdleTtl !== void 0 && rawEnvIdleTtl !== "" ? Number(rawEnvIdleTtl) : void 0;
+  const pansouIdleTtlMs = envIdleTtl !== void 0 && Number.isFinite(envIdleTtl) && envIdleTtl >= 0 ? envIdleTtl : fileCfg.pansouIdleTtlMs ?? 9e4;
+  const pansouEnabledPlugins = sanitizeEnabledPlugins(env.STARFIRE_PANSOU_ENABLED_PLUGINS) ?? fileCfg.pansouEnabledPlugins;
+  const pansouProxy = sanitizePanSouProxyUrl(env.STARFIRE_PANSOU_PROXY) ?? fileCfg.pansouProxy ?? sanitizePanSouProxyUrl(
+    env.ALL_PROXY ?? env.all_proxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy
+  );
+  const pansouAutoDownload = env.STARFIRE_PANSOU_AUTO_DOWNLOAD !== void 0 ? env.STARFIRE_PANSOU_AUTO_DOWNLOAD.trim().toLowerCase() !== "false" : true;
   return {
     dataDir,
-    pansouBaseUrl: env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0,
+    pansouMode,
+    pansouBaseUrl,
+    pansouBinaryPath: env.STARFIRE_PANSOU_BIN?.trim() || fileCfg.pansouBinaryPath || void 0,
+    pansouReleaseRepo,
+    pansouReleaseTag,
+    pansouIdleTtlMs,
+    pansouEnabledPlugins,
+    pansouProxy,
+    pansouAutoDownload,
     customSearchProviders,
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
@@ -274,7 +382,7 @@ var REDACTION_RULES = [
   },
   {
     name: "url_userinfo_password",
-    pattern: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
+    pattern: /((?:https?|socks5h?):\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
     replacement: `$1${REDACTED}$3`
   },
   {

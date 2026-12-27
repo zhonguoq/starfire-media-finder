@@ -31,7 +31,7 @@ jobs:
 
       - name: Verify committed self-contained bundle is tracked and up-to-date
         run: |
-          test -z "$(git status --porcelain -- plugins/starfire-media-finder/scripts/mcp-server.mjs plugins/starfire-media-finder/scripts/secrets-cli.mjs)"
+          test -z "$(git status --porcelain -- plugins/starfire-media-finder/scripts/mcp-server.mjs plugins/starfire-media-finder/scripts/secrets-cli.mjs plugins/starfire-media-finder/scripts/pansou-cli.mjs)"
 
       - name: Package versioned distributable .zip artifacts
         run: |

@@ -4,8 +4,9 @@ import { isIP } from "node:net";
 import tls from "node:tls";
 import type { FetchLike } from "../metadata/tmdb.js";
 import { redactString } from "../security/redactor.js";
+import { isCloudMetadataHost } from "../security/ssrf.js";
 
-const BLOCKED_PROXY_METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "metadata"]);
+const DEFAULT_MAX_PROXY_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 function stripBrackets(hostname: string): string {
   return hostname.replace(/^\[|\]$/g, "");
@@ -81,8 +82,7 @@ export function resolveProxyUrl(targetUrl: string, env: NodeJS.ProcessEnv = proc
     if (proxyParsed.protocol !== "http:" && proxyParsed.protocol !== "https:") {
       return undefined;
     }
-    const cleanProxyHost = stripBrackets(proxyParsed.hostname).toLowerCase();
-    if (BLOCKED_PROXY_METADATA_HOSTS.has(cleanProxyHost)) {
+    if (isCloudMetadataHost(proxyParsed.hostname)) {
       return undefined;
     }
     return proxyParsed.toString();
@@ -134,13 +134,37 @@ function stripReservedHeaders(headers: Record<string, string>): Record<string, s
   return cleaned;
 }
 
-export function collectIncomingMessage(res: http.IncomingMessage): Promise<Response> {
+export function collectIncomingMessage(
+  res: http.IncomingMessage,
+  maxBytes = DEFAULT_MAX_PROXY_RESPONSE_BYTES
+): Promise<Response> {
   return new Promise((resolve, reject) => {
+    const contentLenRaw = res.headers["content-length"];
+    const contentLen = typeof contentLenRaw === "string" ? Number(contentLenRaw) : NaN;
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      res.destroy();
+      reject(new Error(`Proxied response Content-Length ${contentLen} exceeds limit ${maxBytes} bytes`));
+      return;
+    }
+
     const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let failed = false;
     res.on("data", (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      if (failed) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        failed = true;
+        chunks.length = 0;
+        res.destroy();
+        reject(new Error(`Proxied response exceeded limit ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(buf);
     });
     res.on("end", () => {
+      if (failed) return;
       const headers = new Headers();
       for (const [k, v] of Object.entries(res.headers)) {
         if (v === undefined) continue;
@@ -151,10 +175,12 @@ export function collectIncomingMessage(res: http.IncomingMessage): Promise<Respo
         }
       }
       const status = res.statusCode ?? 502;
-      const body = status === 204 || status === 304 ? null : Buffer.concat(chunks);
+      const body = status === 204 || status === 304 ? null : Buffer.concat(chunks, totalBytes);
       resolve(new Response(body, { status, statusText: res.statusMessage ?? "", headers }));
     });
-    res.on("error", reject);
+    res.on("error", (err) => {
+      if (!failed) reject(err);
+    });
   });
 }
 

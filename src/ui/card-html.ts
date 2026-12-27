@@ -37,7 +37,7 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
 
   if (result.usedDemoMode) {
     lines.push(
-      "\n> [!NOTE]\n> 当前未配置 `PANSOU_BASE_URL`，正在使用内置确定性演示源（`demo-fixture`）。配置自建 PanSou 后即可检索真实网盘与磁力资源。"
+      "\n> [!NOTE]\n> 当前启用了演示模式（`STARFIRE_PANSOU_MODE=demo`），以下结果来自内置确定性演示源（`demo-fixture`）。移除该配置即可自动切换至内置按需 PanSou CLI（免 Docker）检索真实网盘与磁力资源。"
     );
   }
 
@@ -543,7 +543,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
           : '';
 
         const demoBanner = data.usedDemoMode
-          ? '<div class="banner">当前为本地确定性演示模式（未配置 PANSOU_BASE_URL）。点击转存按钮将通过 MCP 工具触发人工审批门禁。</div>'
+          ? '<div class="banner">当前启用了演示模式（STARFIRE_PANSOU_MODE=demo）。移除该配置即可自动切换至内置按需 PanSou CLI（免 Docker）。</div>'
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];

@@ -2,18 +2,20 @@ import { runInNewContext } from "node:vm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it } from "vitest";
+import { loadConfig } from "../src/config.js";
 import { createMediaFinderServer } from "../src/server.js";
 import { MemorySecretStore } from "../src/security/keychain.js";
 import { MCP_APP_MIME_TYPE, RESULTS_CARD_RESOURCE_URI } from "../src/ui/card-html.js";
 
 describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, season packs & redaction", () => {
-  it("lists all 10 tools and 1 MCP App UI resource, executes search, auto-returns QR link (openBrowser:false) on missing auth, and renders HTML card", async () => {
+  it("lists all 12 tools and 1 MCP App UI resource, executes search, auto-returns QR link (openBrowser:false) on missing auth, and renders HTML card", async () => {
     const secretStore = new MemorySecretStore({
       TMDB_API_KEY: "top-secret-tmdb-key-do-not-leak"
     });
     let openBrowserCalls = 0;
 
     const { server, pan115AuthManager } = createMediaFinderServer({
+      config: loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
       secretStore,
       openBrowserImpl: async () => {
         openBrowserCalls += 1;
@@ -527,11 +529,13 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
     const { server, pan115AuthManager } = createMediaFinderServer({
       secretStore: store,
       config: {
+        ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
         pansouBaseUrl: undefined,
         customSearchProviders: [],
         bangumiUserAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://example.com)",
         enableNicheProvider: false,
         pan115DefaultCid: "0",
+        pan115RootConfigured: false,
         pan115DefaultRemoteAccess: "tunnel",
         baiduDefaultTargetPath: "/StarfireDownloads",
         metadataCacheTtlMs: 60000,
@@ -609,6 +613,7 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       const { server, pan115AuthManager } = createMediaFinderServer({
         secretStore: store,
         config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
           dataDir,
           pansouBaseUrl: undefined,
           customSearchProviders: [],
@@ -840,6 +845,7 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
           const { server: s2, pan115AuthManager: m2 } = createMediaFinderServer({
             secretStore: staleStore,
             config: {
+              ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
               dataDir: staleDir,
               pansouBaseUrl: undefined,
               customSearchProviders: [],
@@ -928,6 +934,7 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
           const { server: s3, pan115AuthManager: m3 } = createMediaFinderServer({
             secretStore: oaStore,
             config: {
+              ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
               dataDir: oaDir,
               pansouBaseUrl: undefined,
               customSearchProviders: [],

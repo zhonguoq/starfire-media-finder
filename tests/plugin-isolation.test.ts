@@ -35,6 +35,7 @@ describe("REQ-05 & REQ-06: Distributable plugin structure, dev-vs-usage separati
       "hooks.json",
       "scripts/mcp-server.mjs",
       "scripts/secrets-cli.mjs",
+      "scripts/pansou-cli.mjs",
       "scripts/write-gate.mjs",
       "scripts/secret-guard.mjs",
       "skills/media-find/SKILL.md",

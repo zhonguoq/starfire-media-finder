@@ -5,6 +5,7 @@ import { PassThrough } from "node:stream";
 import type tls from "node:tls";
 import { describe, expect, it, vi } from "vitest";
 import {
+  collectIncomingMessage,
   createProxyAwareFetch,
   formatNetworkError,
   performProxiedRequest,
@@ -72,6 +73,25 @@ describe("REQ-01 & REQ-06: Proxy-aware HTTP fetch, CONNECT tunnel & error redact
     expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "socks5://127.0.0.1:10808" })).toBeUndefined();
     expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "http://169.254.169.254" })).toBeUndefined();
     expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "http://metadata.google.internal" })).toBeUndefined();
+    // M2: IPv4-mapped IPv6, trailing dot, and ECS link-local metadata proxies must be blocked
+    expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "http://[::ffff:169.254.169.254]/" })).toBeUndefined();
+    expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "http://metadata.google.internal./" })).toBeUndefined();
+    expect(resolveProxyUrl("https://api.bgm.tv/v0/search/subjects", { HTTPS_PROXY: "http://169.254.170.2/" })).toBeUndefined();
+  });
+
+  it("M1: collectIncomingMessage enforces streaming byte cap and rejects oversized Content-Length", async () => {
+    const oversizedHeaderRes = new PassThrough() as unknown as http.IncomingMessage;
+    oversizedHeaderRes.statusCode = 200;
+    oversizedHeaderRes.headers = { "content-length": "1024" };
+    await expect(collectIncomingMessage(oversizedHeaderRes, 128)).rejects.toThrow(/exceeds limit 128/);
+
+    const oversizedStreamRes = new PassThrough() as unknown as http.IncomingMessage;
+    oversizedStreamRes.statusCode = 200;
+    oversizedStreamRes.headers = {};
+    const promise = collectIncomingMessage(oversizedStreamRes, 64);
+    (oversizedStreamRes as unknown as PassThrough).write(Buffer.alloc(40, 0x41));
+    (oversizedStreamRes as unknown as PassThrough).write(Buffer.alloc(40, 0x42));
+    await expect(promise).rejects.toThrow(/exceeded limit 64/);
   });
 
   it("handles malformed percent sequences in proxy credentials without throwing URIError", () => {

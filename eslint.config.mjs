@@ -10,7 +10,8 @@ export default tseslint.config(
       "node_modules/**",
       "coverage/**",
       "plugins/starfire-media-finder/scripts/mcp-server.mjs",
-      "plugins/starfire-media-finder/scripts/secrets-cli.mjs"
+      "plugins/starfire-media-finder/scripts/secrets-cli.mjs",
+      "plugins/starfire-media-finder/scripts/pansou-cli.mjs"
     ]
   },
   js.configs.recommended,

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -79,7 +79,8 @@ async function main() {
         ...sandboxEnv,
         PLUGIN_ROOT: installedDir,
         PLUGIN_DATA: pluginDataDir,
-        STARFIRE_ENABLE_NICHE_PROVIDER: "false"
+        STARFIRE_ENABLE_NICHE_PROVIDER: "false",
+        STARFIRE_PANSOU_MODE: "demo"
       }
     });
 
@@ -131,6 +132,68 @@ async function main() {
       encoding: "utf8"
     });
     assert.ok(cliStatus.includes("TMDB_API_KEY"), "Installed secrets-cli.mjs status must list known secret keys");
+
+    // Verify installed standalone pansou-cli.mjs (status + oneshot search against isolated mock binary)
+    const installedPansouCli = join(installedDir, "scripts", "pansou-cli.mjs");
+    assert.ok(existsSync(installedPansouCli), "Bundled scripts/pansou-cli.mjs must exist in installed plugin");
+    const pansouStatus = JSON.parse(
+      execFileSync(process.execPath, [installedPansouCli, "status", "--json"], {
+        cwd: consumerWorkspace,
+        env: { ...sandboxEnv, STARFIRE_DATA_DIR: pluginDataDir },
+        encoding: "utf8"
+      })
+    );
+    assert.equal(pansouStatus.ok, true);
+    assert.equal(pansouStatus.mode, "managed");
+
+    const mockPansouBin = join(sandboxRoot, "mock-pansou.mjs");
+    writeFileSync(
+      mockPansouBin,
+      `#!${process.execPath}
+import http from "node:http";
+const port = Number(process.env.PORT || 18888);
+const srv = http.createServer((req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", mock: true }));
+    return;
+  }
+  if (req.url === "/api/search" && req.method === "POST") {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const kw = JSON.parse(body || "{}").kw || "";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        code: 0,
+        data: {
+          merged_by_type: {
+            "115": [{ url: "https://115.com/s/swsandbox01?password=abcd", note: kw + " 1080p", source: "sandbox-mock" }]
+          }
+        }
+      }));
+    });
+    return;
+  }
+  res.writeHead(404).end();
+});
+srv.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+`,
+      "utf8"
+    );
+    chmodSync(mockPansouBin, 0o755);
+
+    const pansouSearch = JSON.parse(
+      execFileSync(process.execPath, [installedPansouCli, "search", "沙丘2", "--json"], {
+        cwd: consumerWorkspace,
+        env: { ...sandboxEnv, STARFIRE_DATA_DIR: pluginDataDir, STARFIRE_PANSOU_BIN: mockPansouBin },
+        encoding: "utf8"
+      })
+    );
+    assert.equal(pansouSearch.ok, true);
+    assert.equal(pansouSearch.total, 1);
+    assert.equal(pansouSearch.items[0]?.sourceType, "pan115");
 
     const gateAsk = JSON.parse(
       execFileSync(process.execPath, ["./scripts/write-gate.mjs"], {

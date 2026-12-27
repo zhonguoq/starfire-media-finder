@@ -5,7 +5,18 @@ Self-contained Google Antigravity (`agy`) plugin bundle for natural-language mov
 ## Prerequisites
 
 - Node.js `>= 20.0.0`
-- No `npm install` required: the bundled MCP server (`scripts/mcp-server.mjs`) and OS Keychain helper (`scripts/secrets-cli.mjs`) are fully self-contained.
+- No `npm install` and **no Docker required**: the bundled MCP server (`scripts/mcp-server.mjs`), OS Keychain helper (`scripts/secrets-cli.mjs`), and on-demand PanSou CLI (`scripts/pansou-cli.mjs`) are fully self-contained.
+
+## Built-In On-Demand PanSou CLI
+
+By default (when `PANSOU_BASE_URL` is unset), Starfire lazily downloads the SHA-256-verified platform binary of `fish2018/pansou` from the public `pansou-bin-latest` release into `${PLUGIN_DATA}/bin/`, binds strictly to `127.0.0.1`, inherits system proxy settings, and shuts down when idle:
+
+```bash
+node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs status --json
+node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs doctor --json
+node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs search "沙丘2" --json
+node ~/.gemini/config/plugins/starfire-media-finder/scripts/pansou-cli.mjs update
+```
 
 ## Installation & Removal
 

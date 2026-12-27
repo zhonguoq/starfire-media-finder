@@ -25,6 +25,20 @@ npm run dev:try -- card "沙丘2 2024 4K"
 - **MCP 工具 / MCP App 卡片热重载**：终端 2 中的 `agy` 通过 [scripts/dev-mcp-proxy.mjs](scripts/dev-mcp-proxy.mjs) 维持单条持久 `stdio` 连接；每次保存 `src/**` 后代理无缝重启底层 Worker、自动重放 `initialize` 握手并推送 `notifications/tools/list_changed`；若编译报错则直接提示错误信息且不掉线。
 - **Hooks / Skills / Rules 实时生效**：开发沙盒自动同步真实文件（零软链接）到独立 `consumer-workspace/dev-plugins/starfire-media-finder/`，修改后下一次工具调用或 `/media-find` 立即生效。
 
+## 内置按需 PanSou CLI（免 Docker 开箱即用）
+
+未配置 `PANSOU_BASE_URL` 时，插件默认使用内置按需托管的 PanSou CLI（`plugins/starfire-media-finder/scripts/pansou-cli.mjs`）：
+- 首次搜索自动从本仓库公开发布的 `pansou-bin-latest` 下载对应平台二进制（`darwin-arm64` / `darwin-x64` / `linux-x64` / `linux-arm64` / `win32-x64`）并执行 **SHA-256 双重校验**。
+- 仅监听 `127.0.0.1` 随机端口、子进程环境变量最小化隔离（绝不透传任何网盘/API 密钥）、自动继承系统代理，并在空闲 `90s`（或 CLI `--oneshot`）后自动退出。
+- 可独立作为命令行工具调用：
+
+```bash
+npm run pansou -- status
+npm run pansou -- doctor
+npm run pansou -- search "沙丘2" --json
+npm run pansou -- update
+```
+
 ## 一键全量验证（含独立目录沙盒安装/测试/卸载）
 
 ```bash

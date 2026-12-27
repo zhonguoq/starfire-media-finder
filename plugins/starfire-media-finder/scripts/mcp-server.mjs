@@ -21640,13 +21640,53 @@ function isPrivateOrReservedIpv6(ip) {
   if (normalized.startsWith("fe80:")) return true;
   if (normalized.startsWith("::ffff:")) {
     const mapped = normalized.slice("::ffff:".length);
-    return isPrivateOrReservedIpv4(mapped);
+    if (mapped.includes(".")) {
+      return isPrivateOrReservedIpv4(mapped);
+    }
+    const parts = mapped.split(":");
+    if (parts.length === 2) {
+      const hi = Number.parseInt(parts[0], 16);
+      const lo = Number.parseInt(parts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv42 = `${hi >> 8 & 255}.${hi & 255}.${lo >> 8 & 255}.${lo & 255}`;
+        return isPrivateOrReservedIpv4(ipv42);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+function normalizeHostForCheck(hostname2) {
+  return hostname2.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+}
+function isCloudMetadataHost(hostname2) {
+  const clean = normalizeHostForCheck(hostname2);
+  if (!clean) return false;
+  if (clean === "metadata.google.internal" || clean === "metadata") return true;
+  const ipVersion = isIP(clean);
+  if (ipVersion === 4) {
+    const [a, b] = clean.split(".").map(Number);
+    return a === 169 && b === 254;
+  }
+  if (ipVersion === 6 && clean.startsWith("::ffff:")) {
+    const mapped = clean.slice("::ffff:".length);
+    if (mapped.includes(".")) {
+      return isCloudMetadataHost(mapped);
+    }
+    const parts = mapped.split(":");
+    if (parts.length === 2) {
+      const hi = Number.parseInt(parts[0], 16);
+      const lo = Number.parseInt(parts[1], 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return (hi >> 8 & 255) === 169 && (hi & 255) === 254;
+      }
+    }
   }
   return false;
 }
 function isPrivateIpOrLoopbackHost(hostname2) {
-  const clean = hostname2.replace(/^\[|\]$/g, "").toLowerCase();
-  if (clean === "localhost" || clean.endsWith(".localhost") || clean === "metadata.google.internal" || clean === "metadata") {
+  const clean = normalizeHostForCheck(hostname2);
+  if (clean === "localhost" || clean.endsWith(".localhost") || isCloudMetadataHost(clean)) {
     return true;
   }
   const ipVersion = isIP(clean);
@@ -21665,8 +21705,11 @@ function assertSafeOutboundUrl(rawUrl, options = {}) {
   } catch {
     throw new Error(`Invalid outbound URL: ${rawUrl}`);
   }
-  const hostname2 = parsed.hostname.toLowerCase();
-  const allowLocalHosts = (options.allowLocalHosts ?? []).map((h) => h.toLowerCase());
+  if (parsed.username || parsed.password) {
+    throw new Error("SSRF Guard blocked outbound URL containing embedded credentials");
+  }
+  const hostname2 = normalizeHostForCheck(parsed.hostname);
+  const allowLocalHosts = (options.allowLocalHosts ?? []).map((h) => normalizeHostForCheck(h));
   const isExplicitlyAllowedLocal = allowLocalHosts.includes(hostname2);
   if (parsed.protocol !== "https:") {
     const allowHttp = parsed.protocol === "http:" && options.allowHttpForLocal && isExplicitlyAllowedLocal;
@@ -22677,7 +22720,7 @@ var REDACTION_RULES = [
   },
   {
     name: "url_userinfo_password",
-    pattern: /(https?:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
+    pattern: /((?:https?|socks5h?):\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi,
     replacement: `$1${REDACTED}$3`
   },
   {
@@ -24999,7 +25042,7 @@ import http from "node:http";
 import https from "node:https";
 import { isIP as isIP2 } from "node:net";
 import tls from "node:tls";
-var BLOCKED_PROXY_METADATA_HOSTS = /* @__PURE__ */ new Set(["169.254.169.254", "metadata.google.internal", "metadata"]);
+var DEFAULT_MAX_PROXY_RESPONSE_BYTES = 64 * 1024 * 1024;
 function stripBrackets(hostname2) {
   return hostname2.replace(/^\[|\]$/g, "");
 }
@@ -25057,8 +25100,7 @@ function resolveProxyUrl(targetUrl, env = process.env) {
     if (proxyParsed.protocol !== "http:" && proxyParsed.protocol !== "https:") {
       return void 0;
     }
-    const cleanProxyHost = stripBrackets(proxyParsed.hostname).toLowerCase();
-    if (BLOCKED_PROXY_METADATA_HOSTS.has(cleanProxyHost)) {
+    if (isCloudMetadataHost(proxyParsed.hostname)) {
       return void 0;
     }
     return proxyParsed.toString();
@@ -25106,13 +25148,33 @@ function stripReservedHeaders(headers) {
   }
   return cleaned;
 }
-function collectIncomingMessage(res) {
+function collectIncomingMessage(res, maxBytes = DEFAULT_MAX_PROXY_RESPONSE_BYTES) {
   return new Promise((resolve, reject) => {
+    const contentLenRaw = res.headers["content-length"];
+    const contentLen = typeof contentLenRaw === "string" ? Number(contentLenRaw) : NaN;
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      res.destroy();
+      reject(new Error(`Proxied response Content-Length ${contentLen} exceeds limit ${maxBytes} bytes`));
+      return;
+    }
     const chunks = [];
+    let totalBytes = 0;
+    let failed = false;
     res.on("data", (chunk) => {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      if (failed) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maxBytes) {
+        failed = true;
+        chunks.length = 0;
+        res.destroy();
+        reject(new Error(`Proxied response exceeded limit ${maxBytes} bytes`));
+        return;
+      }
+      chunks.push(buf);
     });
     res.on("end", () => {
+      if (failed) return;
       const headers = new Headers();
       for (const [k, v] of Object.entries(res.headers)) {
         if (v === void 0) continue;
@@ -25123,10 +25185,12 @@ function collectIncomingMessage(res) {
         }
       }
       const status = res.statusCode ?? 502;
-      const body = status === 204 || status === 304 ? null : Buffer.concat(chunks);
+      const body = status === 204 || status === 304 ? null : Buffer.concat(chunks, totalBytes);
       resolve(new Response(body, { status, statusText: res.statusMessage ?? "", headers }));
     });
-    res.on("error", reject);
+    res.on("error", (err) => {
+      if (!failed) reject(err);
+    });
   });
 }
 var DEFAULT_TRANSPORT_DEPS = {
@@ -26993,6 +27057,51 @@ var Pan115OfflineAdapter = class {
 // src/config.ts
 import { existsSync as existsSync2, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+var ALLOWED_PROXY_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:", "socks5:", "socks5h:"]);
+var RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var RELEASE_TAG_RE = /^[A-Za-z0-9._-]+$/;
+var PLUGIN_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+function isValidReleaseRepo(raw) {
+  const trimmed = raw?.trim() ?? "";
+  if (!RELEASE_REPO_RE.test(trimmed)) return false;
+  const parts = trimmed.split("/");
+  return parts.length === 2 && parts.every((seg) => seg !== "." && seg !== ".." && !seg.includes(".."));
+}
+function isValidReleaseTag(raw) {
+  const trimmed = raw?.trim() ?? "";
+  if (!RELEASE_TAG_RE.test(trimmed)) return false;
+  return trimmed !== "." && trimmed !== ".." && !trimmed.includes("..");
+}
+function sanitizePanSouProxyUrl(raw) {
+  const trimmed = raw?.trim();
+  if (!trimmed) return void 0;
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) return void 0;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+    if (!host || isCloudMetadataHost(host)) return void 0;
+    return parsed.toString();
+  } catch {
+    return void 0;
+  }
+}
+function parsePanSouMode(raw) {
+  if (typeof raw !== "string") return void 0;
+  const v = raw.trim().toLowerCase();
+  if (v === "managed" || v === "remote" || v === "demo") return v;
+  return void 0;
+}
+function sanitizeEnabledPlugins(raw) {
+  if (typeof raw === "string") {
+    const items = raw.split(",").map((s) => s.trim()).filter((s) => PLUGIN_NAME_RE.test(s));
+    return items.length > 0 ? items : void 0;
+  }
+  if (Array.isArray(raw)) {
+    const items = raw.filter((x) => typeof x === "string").map((s) => s.trim()).filter((s) => PLUGIN_NAME_RE.test(s));
+    return items.length > 0 ? items : void 0;
+  }
+  return void 0;
+}
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
@@ -27008,7 +27117,14 @@ function readRuntimeFileConfig(dataDir) {
     const raw = JSON.parse(readFileSync(filePath, "utf8"));
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     return {
+      pansouMode: parsePanSouMode(raw.pansouMode),
       pansouBaseUrl: typeof raw.pansouBaseUrl === "string" ? raw.pansouBaseUrl.trim() || void 0 : void 0,
+      pansouBinaryPath: typeof raw.pansouBinaryPath === "string" ? raw.pansouBinaryPath.trim() || void 0 : void 0,
+      pansouReleaseRepo: typeof raw.pansouReleaseRepo === "string" && isValidReleaseRepo(raw.pansouReleaseRepo) ? raw.pansouReleaseRepo.trim() : void 0,
+      pansouReleaseTag: typeof raw.pansouReleaseTag === "string" && isValidReleaseTag(raw.pansouReleaseTag) ? raw.pansouReleaseTag.trim() : void 0,
+      pansouIdleTtlMs: typeof raw.pansouIdleTtlMs === "number" && Number.isFinite(raw.pansouIdleTtlMs) && raw.pansouIdleTtlMs >= 0 ? raw.pansouIdleTtlMs : void 0,
+      pansouEnabledPlugins: sanitizeEnabledPlugins(raw.pansouEnabledPlugins),
+      pansouProxy: typeof raw.pansouProxy === "string" ? sanitizePanSouProxyUrl(raw.pansouProxy) : void 0,
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
@@ -27030,8 +27146,53 @@ function updateRuntimeFileConfig(dataDir, patch) {
   }
   const existing = readRuntimeFileConfig(dataDir);
   const next = { ...existing };
+  if ("pansouMode" in patch) {
+    next.pansouMode = parsePanSouMode(patch.pansouMode);
+  }
   if ("pansouBaseUrl" in patch) {
     next.pansouBaseUrl = typeof patch.pansouBaseUrl === "string" ? patch.pansouBaseUrl.trim() || void 0 : void 0;
+  }
+  if ("pansouBinaryPath" in patch) {
+    next.pansouBinaryPath = typeof patch.pansouBinaryPath === "string" ? patch.pansouBinaryPath.trim() || void 0 : void 0;
+  }
+  if ("pansouReleaseRepo" in patch) {
+    if (patch.pansouReleaseRepo === void 0) {
+      next.pansouReleaseRepo = void 0;
+    } else if (isValidReleaseRepo(patch.pansouReleaseRepo)) {
+      next.pansouReleaseRepo = patch.pansouReleaseRepo.trim();
+    } else {
+      throw new Error(`Invalid pansouReleaseRepo: expected owner/repo (got "${patch.pansouReleaseRepo}")`);
+    }
+  }
+  if ("pansouReleaseTag" in patch) {
+    if (patch.pansouReleaseTag === void 0) {
+      next.pansouReleaseTag = void 0;
+    } else if (isValidReleaseTag(patch.pansouReleaseTag)) {
+      next.pansouReleaseTag = patch.pansouReleaseTag.trim();
+    } else {
+      throw new Error(`Invalid pansouReleaseTag: "${patch.pansouReleaseTag}"`);
+    }
+  }
+  if ("pansouIdleTtlMs" in patch) {
+    if (typeof patch.pansouIdleTtlMs === "number" && Number.isFinite(patch.pansouIdleTtlMs) && patch.pansouIdleTtlMs >= 0) {
+      next.pansouIdleTtlMs = patch.pansouIdleTtlMs;
+    } else if (patch.pansouIdleTtlMs === void 0) {
+      next.pansouIdleTtlMs = void 0;
+    }
+  }
+  if ("pansouEnabledPlugins" in patch) {
+    next.pansouEnabledPlugins = patch.pansouEnabledPlugins === void 0 ? void 0 : sanitizeEnabledPlugins(patch.pansouEnabledPlugins);
+  }
+  if ("pansouProxy" in patch) {
+    if (patch.pansouProxy === void 0 || patch.pansouProxy.trim() === "") {
+      next.pansouProxy = void 0;
+    } else {
+      const cleanProxy = sanitizePanSouProxyUrl(patch.pansouProxy);
+      if (!cleanProxy) {
+        throw new Error("Invalid pansouProxy: must use http/https/socks5/socks5h and not target metadata hosts");
+      }
+      next.pansouProxy = cleanProxy;
+    }
   }
   if ("customSearchProviders" in patch && Array.isArray(patch.customSearchProviders)) {
     next.customSearchProviders = patch.customSearchProviders.map((s) => s.trim()).filter(Boolean);
@@ -27086,9 +27247,32 @@ function loadConfig(env = process.env) {
   const pan115RootConfigured = envCidValid || fileCfg.pan115RootConfigured === true;
   const envOverridesFileCid = envCidValid && fileCfg.pan115DefaultCid !== void 0 && envDefaultCid !== fileCfg.pan115DefaultCid;
   const pan115DefaultFolderLabel = envOverridesFileCid ? pan115DefaultCid === "0" ? "/" : void 0 : fileCfg.pan115DefaultFolderLabel || (pan115DefaultCid === "0" ? "/" : void 0);
+  const pansouBaseUrl = env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0;
+  const explicitMode = parsePanSouMode(env.STARFIRE_PANSOU_MODE) ?? fileCfg.pansouMode;
+  const pansouMode = explicitMode ?? (pansouBaseUrl || customSearchProviders.length > 0 ? "remote" : "managed");
+  const envReleaseRepo = env.STARFIRE_PANSOU_RELEASE_REPO?.trim();
+  const pansouReleaseRepo = envReleaseRepo && isValidReleaseRepo(envReleaseRepo) ? envReleaseRepo : fileCfg.pansouReleaseRepo ?? "zhonguoq/starfire-media-finder";
+  const envReleaseTag = env.STARFIRE_PANSOU_RELEASE_TAG?.trim();
+  const pansouReleaseTag = envReleaseTag && isValidReleaseTag(envReleaseTag) ? envReleaseTag : fileCfg.pansouReleaseTag ?? "pansou-bin-latest";
+  const rawEnvIdleTtl = env.STARFIRE_PANSOU_IDLE_TTL_MS?.trim();
+  const envIdleTtl = rawEnvIdleTtl !== void 0 && rawEnvIdleTtl !== "" ? Number(rawEnvIdleTtl) : void 0;
+  const pansouIdleTtlMs = envIdleTtl !== void 0 && Number.isFinite(envIdleTtl) && envIdleTtl >= 0 ? envIdleTtl : fileCfg.pansouIdleTtlMs ?? 9e4;
+  const pansouEnabledPlugins = sanitizeEnabledPlugins(env.STARFIRE_PANSOU_ENABLED_PLUGINS) ?? fileCfg.pansouEnabledPlugins;
+  const pansouProxy = sanitizePanSouProxyUrl(env.STARFIRE_PANSOU_PROXY) ?? fileCfg.pansouProxy ?? sanitizePanSouProxyUrl(
+    env.ALL_PROXY ?? env.all_proxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy
+  );
+  const pansouAutoDownload = env.STARFIRE_PANSOU_AUTO_DOWNLOAD !== void 0 ? env.STARFIRE_PANSOU_AUTO_DOWNLOAD.trim().toLowerCase() !== "false" : true;
   return {
     dataDir,
-    pansouBaseUrl: env.PANSOU_BASE_URL?.trim() || fileCfg.pansouBaseUrl || void 0,
+    pansouMode,
+    pansouBaseUrl,
+    pansouBinaryPath: env.STARFIRE_PANSOU_BIN?.trim() || fileCfg.pansouBinaryPath || void 0,
+    pansouReleaseRepo,
+    pansouReleaseTag,
+    pansouIdleTtlMs,
+    pansouEnabledPlugins,
+    pansouProxy,
+    pansouAutoDownload,
     customSearchProviders,
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
@@ -28433,9 +28617,937 @@ var SearchAggregator = class {
   }
 };
 
+// src/search/managed-pansou.ts
+import { execFileSync, spawn as spawn2 } from "node:child_process";
+import { createHash as createHash3 } from "node:crypto";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync as existsSync3,
+  lstatSync,
+  mkdirSync as mkdirSync2,
+  mkdtempSync,
+  readFileSync as readFileSync2,
+  renameSync as renameSync2,
+  rmSync,
+  statSync,
+  writeFileSync as writeFileSync2
+} from "node:fs";
+import net from "node:net";
+import { homedir, tmpdir } from "node:os";
+import { join as join2, posix } from "node:path";
+var DEFAULT_PANSOU_RELEASE_REPO = "zhonguoq/starfire-media-finder";
+var DEFAULT_PANSOU_RELEASE_TAG = "pansou-bin-latest";
+var DEFAULT_PANSOU_STARTUP_TIMEOUT_MS = 8e3;
+var MAX_PANSOU_ARCHIVE_BYTES = 64 * 1024 * 1024;
+var MAX_DOWNLOAD_REDIRECTS = 5;
+var ALLOWED_GITHUB_DOWNLOAD_HOSTS = [
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+  "github-releases.githubusercontent.com"
+];
+var DEFAULT_PANSOU_ENABLED_PLUGINS = [
+  "dyyjpro",
+  "duoduo",
+  "djgou",
+  "feikuai",
+  "gaoqing888",
+  "hdmoli",
+  "haitunsou",
+  "hunhepan",
+  "ikantv",
+  "jutoushe",
+  "kkv",
+  "dy4k",
+  "libvio",
+  "lingjisp",
+  "lou1",
+  "melost",
+  "meitizy",
+  "miosou",
+  "nyaa",
+  "ouge",
+  "panlian",
+  "pansearch",
+  "qqpd",
+  "quark4k",
+  "quarksoo",
+  "quarktv",
+  "sousou",
+  "thepiratebay",
+  "ting77",
+  "wanou",
+  "weibo",
+  "xb6v",
+  "xiaokupan",
+  "xiaozhang",
+  "xiaoyu",
+  "yingso",
+  "yulinshufa",
+  "yunso",
+  "yunsou",
+  "zlxapp",
+  "zxzj",
+  "rrbt",
+  "quarkres",
+  "diduan",
+  "huban",
+  "labi",
+  "muou",
+  "shandian",
+  "zhizhen",
+  "clxiong",
+  "cyg",
+  "jsnoteclub",
+  "duanjuw",
+  "dyyj",
+  "nsgame",
+  "cldi",
+  "clmao",
+  "susu",
+  "u3c3",
+  "5266ys",
+  "dygang",
+  "leso",
+  "btbtlb",
+  "aipan",
+  "sopanya",
+  "hjzhencai",
+  "pan365",
+  "buerchen",
+  "erxiaopan",
+  "488run",
+  "woniu"
+];
+var SAFE_SYSTEM_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LANG",
+  "LC_ALL",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "SYSTEMROOT"
+];
+var SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
+var PLUGIN_NAME_RE2 = /^[A-Za-z0-9_-]{1,64}$/;
+var MAX_OUTPUT_TAIL_CHARS = 4096;
+function resolvePanSouPlatformAsset(platform = process.platform, arch = process.arch) {
+  const pair = `${platform}-${arch}`;
+  switch (pair) {
+    case "darwin-arm64":
+      return {
+        key: "darwin-arm64",
+        platform,
+        arch,
+        assetName: "pansou-darwin-arm64.tar.gz",
+        archiveType: "tar.gz",
+        binaryName: "pansou"
+      };
+    case "darwin-x64":
+      return {
+        key: "darwin-x64",
+        platform,
+        arch,
+        assetName: "pansou-darwin-x64.tar.gz",
+        archiveType: "tar.gz",
+        binaryName: "pansou"
+      };
+    case "linux-x64":
+      return {
+        key: "linux-x64",
+        platform,
+        arch,
+        assetName: "pansou-linux-x64.tar.gz",
+        archiveType: "tar.gz",
+        binaryName: "pansou"
+      };
+    case "linux-arm64":
+      return {
+        key: "linux-arm64",
+        platform,
+        arch,
+        assetName: "pansou-linux-arm64.tar.gz",
+        archiveType: "tar.gz",
+        binaryName: "pansou"
+      };
+    case "win32-x64":
+      return {
+        key: "win32-x64",
+        platform,
+        arch,
+        assetName: "pansou-win32-x64.zip",
+        archiveType: "zip",
+        binaryName: "pansou.exe"
+      };
+    default:
+      throw new Error(
+        `Unsupported platform for built-in PanSou binary: ${platform}/${arch}. Configure PANSOU_BASE_URL or STARFIRE_PANSOU_BIN instead.`
+      );
+  }
+}
+function getPanSouPaths(dataDir, platform = process.platform) {
+  const rootDir = dataDir?.trim() || join2(homedir(), ".starfire-media-finder");
+  const binDir = join2(rootDir, "bin");
+  const binaryName = platform === "win32" ? "pansou.exe" : "pansou";
+  return {
+    rootDir,
+    binDir,
+    binaryPath: join2(binDir, binaryName),
+    metaPath: join2(binDir, "pansou-meta.json"),
+    cacheDir: join2(rootDir, "pansou-cache")
+  };
+}
+function readBinaryMeta(metaPath) {
+  if (!existsSync3(metaPath)) return void 0;
+  try {
+    const raw = JSON.parse(readFileSync2(metaPath, "utf8"));
+    if (!raw || typeof raw !== "object" || typeof raw.tag !== "string" || typeof raw.sha256 !== "string") {
+      return void 0;
+    }
+    return raw;
+  } catch {
+    return void 0;
+  }
+}
+function writeBinaryMetaAtomic(metaPath, meta) {
+  const tmp = `${metaPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync2(tmp, `${JSON.stringify(meta, null, 2)}
+`, "utf8");
+    renameSync2(tmp, metaPath);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+function parseChecksumsTxt(raw) {
+  const out = /* @__PURE__ */ new Map();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?([^\s]+)$/);
+    if (!match) continue;
+    const hash = match[1].toLowerCase();
+    const filename = match[2].replace(/^\.\//, "");
+    const existing = out.get(filename);
+    if (existing && existing !== hash) {
+      throw new Error(`Conflicting duplicate checksum entries in checksums.txt for ${filename}`);
+    }
+    out.set(filename, hash);
+  }
+  return out;
+}
+async function readResponseBytesWithLimit(res, maxBytes) {
+  const contentLenHeader = res.headers.get("content-length");
+  if (contentLenHeader) {
+    const parsedLen = Number(contentLenHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new Error(`PanSou download rejected: Content-Length ${parsedLen} exceeds limit ${maxBytes} bytes`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {
+          });
+          throw new Error(`PanSou download rejected: response exceeded limit ${maxBytes} bytes`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    throw new Error(`PanSou download rejected: response exceeded limit ${maxBytes} bytes`);
+  }
+  return Buffer.from(ab);
+}
+async function fetchVerifiedGithubResource(initialUrl, options = {}) {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const maxBytes = options.maxBytes ?? MAX_PANSOU_ARCHIVE_BYTES;
+  const timeoutMs = options.timeoutMs ?? 6e4;
+  const maxRedirects = options.maxRedirects ?? MAX_DOWNLOAD_REDIRECTS;
+  const deadline = Date.now() + timeoutMs;
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    assertSafeOutboundUrl(currentUrl, {
+      allowedExactHosts: ALLOWED_GITHUB_DOWNLOAD_HOSTS,
+      allowedHostSuffixes: []
+    });
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`PanSou download timed out after ${timeoutMs}ms`);
+    }
+    const res = await fetchImpl(currentUrl, {
+      method: "GET",
+      redirect: "manual",
+      headers: {
+        Accept: "*/*",
+        "User-Agent": "starfire-media-finder/pansou-provisioner"
+      },
+      signal: AbortSignal.timeout(remainingMs)
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      await res.body?.cancel().catch(() => {
+      });
+      if (!location) {
+        throw new Error(`PanSou download redirect (HTTP ${res.status}) missing Location header`);
+      }
+      if (hop === maxRedirects) {
+        throw new Error(`PanSou download exceeded max redirects (${maxRedirects})`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new Error(`PanSou download failed: HTTP ${res.status} for ${currentUrl}`);
+    }
+    return await readResponseBytesWithLimit(res, maxBytes);
+  }
+  throw new Error(`PanSou download exceeded max redirects (${maxRedirects})`);
+}
+function validateArchiveEntryName(entryRaw, expectedBinaryName) {
+  const entry = entryRaw.trim();
+  if (!entry) return;
+  if (entry.startsWith("/") || entry.startsWith("\\") || /^[A-Za-z]:/.test(entry)) {
+    throw new Error(`Unsafe archive entry (absolute path): ${entry}`);
+  }
+  const normalizedPosix = entry.replace(/\\/g, "/");
+  const segments = normalizedPosix.split("/");
+  if (segments.includes("..")) {
+    throw new Error(`Unsafe archive entry (path traversal): ${entry}`);
+  }
+  const canonical = posix.normalize(normalizedPosix).replace(/^\.\//, "");
+  if (canonical !== expectedBinaryName) {
+    throw new Error(
+      `Unexpected archive entry "${entry}" (expected strictly "${expectedBinaryName}")`
+    );
+  }
+}
+function extractVerifiedArchive(archivePath, archiveType, expectedBinaryName, destBinaryPath) {
+  const listArgs = archiveType === "tar.gz" ? ["-tzf", archivePath] : ["-tf", archivePath];
+  const listing = execFileSync("tar", listArgs, { encoding: "utf8" });
+  const entries = listing.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (entries.length === 0) {
+    throw new Error("PanSou archive is empty");
+  }
+  for (const entry of entries) {
+    validateArchiveEntryName(entry, expectedBinaryName);
+  }
+  if (entries.length > 1) {
+    throw new Error(`PanSou archive contains multiple entries (${entries.length}); expected 1 binary`);
+  }
+  const stageDir = mkdtempSync(join2(tmpdir(), "starfire-pansou-extract-"));
+  const tmpDest = `${destBinaryPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    const extractArgs = archiveType === "tar.gz" ? ["-xzf", archivePath, "-C", stageDir] : ["-xf", archivePath, "-C", stageDir];
+    execFileSync("tar", extractArgs);
+    const extractedPath = join2(stageDir, expectedBinaryName);
+    if (!existsSync3(extractedPath)) {
+      throw new Error(`Extracted archive missing expected binary "${expectedBinaryName}"`);
+    }
+    const lst = lstatSync(extractedPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(`Extracted entry "${expectedBinaryName}" is not a regular file`);
+    }
+    chmodSync(extractedPath, 493);
+    copyFileSync(extractedPath, tmpDest);
+    chmodSync(tmpDest, 493);
+    renameSync2(tmpDest, destBinaryPath);
+  } catch (err) {
+    rmSync(tmpDest, { force: true });
+    throw err;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+var downloadMutexByPath = /* @__PURE__ */ new Map();
+async function ensurePanSouBinary(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const arch = options.arch ?? process.arch;
+  const paths = getPanSouPaths(options.dataDir, platform);
+  if (options.explicitBinaryPath?.trim()) {
+    const explicit = options.explicitBinaryPath.trim();
+    if (!existsSync3(explicit)) {
+      throw new Error(`Configured STARFIRE_PANSOU_BIN does not exist: ${explicit}`);
+    }
+    const st = statSync(explicit);
+    if (!st.isFile()) {
+      throw new Error(`Configured STARFIRE_PANSOU_BIN is not a file: ${explicit}`);
+    }
+    return { binaryPath: explicit, source: "custom", paths };
+  }
+  const repo = options.releaseRepo ?? DEFAULT_PANSOU_RELEASE_REPO;
+  const tag = options.releaseTag ?? DEFAULT_PANSOU_RELEASE_TAG;
+  if (!isValidReleaseRepo(repo)) {
+    throw new Error(`Invalid PanSou releaseRepo "${repo}": expected owner/repo without traversal`);
+  }
+  if (!isValidReleaseTag(tag)) {
+    throw new Error(`Invalid PanSou releaseTag "${tag}": contains disallowed characters or traversal`);
+  }
+  const cachedIsRegularFile = (() => {
+    if (!existsSync3(paths.binaryPath)) return false;
+    try {
+      const lst = lstatSync(paths.binaryPath);
+      return !lst.isSymbolicLink() && lst.isFile();
+    } catch {
+      return false;
+    }
+  })();
+  if (!options.forceUpdate && !options.checkForUpdate && cachedIsRegularFile) {
+    const existingMeta = readBinaryMeta(paths.metaPath);
+    if (!options.releaseTag || existingMeta?.tag === tag) {
+      return { binaryPath: paths.binaryPath, source: "cached", meta: existingMeta, paths };
+    }
+  }
+  if (options.autoDownload === false) {
+    throw new Error(
+      "PanSou \u4E8C\u8FDB\u5236\u5C1A\u672A\u4E0B\u8F7D\u4E14\u5DF2\u7981\u7528\u81EA\u52A8\u4E0B\u8F7D\uFF08STARFIRE_PANSOU_AUTO_DOWNLOAD=false\uFF09\u3002\u8BF7\u8FD0\u884C pansou-cli update \u6216\u914D\u7F6E PANSOU_BASE_URL / STARFIRE_PANSOU_BIN\u3002"
+    );
+  }
+  const modeKey = options.forceUpdate ? "force" : options.checkForUpdate ? "check" : "normal";
+  const inflightKey = `${paths.binaryPath}|${repo}|${tag}|${platform}-${arch}|${modeKey}`;
+  const existingFlight = downloadMutexByPath.get(inflightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+  const job = (async () => {
+    const asset = resolvePanSouPlatformAsset(platform, arch);
+    const baseUrl = `https://github.com/${repo}/releases/download/${tag}`;
+    const timeoutMs = options.timeoutMs ?? 6e4;
+    options.onProgress?.(`[pansou] \u6B63\u5728\u4ECE ${repo}@${tag} \u83B7\u53D6 ${asset.key} \u7248\u672C\u6E05\u5355...`);
+    const [manifestBuf, checksumsBuf] = await Promise.all([
+      fetchVerifiedGithubResource(`${baseUrl}/manifest.json`, {
+        fetchImpl: options.fetchImpl,
+        maxBytes: 1024 * 1024,
+        timeoutMs
+      }),
+      fetchVerifiedGithubResource(`${baseUrl}/checksums.txt`, {
+        fetchImpl: options.fetchImpl,
+        maxBytes: 1024 * 1024,
+        timeoutMs
+      })
+    ]);
+    const manifest = JSON.parse(manifestBuf.toString("utf8"));
+    const manifestAsset = manifest?.assets?.[asset.key];
+    if (!manifestAsset || manifestAsset.filename !== asset.assetName) {
+      throw new Error(
+        `PanSou release manifest missing expected asset for ${asset.key} (${asset.assetName})`
+      );
+    }
+    const checksumsMap = parseChecksumsTxt(checksumsBuf.toString("utf8"));
+    const checksumFromTxt = checksumsMap.get(asset.assetName);
+    const checksumFromManifest = manifestAsset.sha256?.toLowerCase();
+    if (!checksumFromManifest || !SHA256_HEX_RE.test(checksumFromManifest)) {
+      throw new Error(`Invalid SHA-256 in manifest.json for ${asset.assetName}`);
+    }
+    if (!checksumFromTxt || !SHA256_HEX_RE.test(checksumFromTxt)) {
+      throw new Error(`Missing or invalid SHA-256 in checksums.txt for ${asset.assetName}`);
+    }
+    if (checksumFromManifest !== checksumFromTxt) {
+      throw new Error(
+        `SHA-256 mismatch between manifest.json and checksums.txt for ${asset.assetName}`
+      );
+    }
+    if (!options.forceUpdate && options.checkForUpdate && cachedIsRegularFile) {
+      const existingMeta = readBinaryMeta(paths.metaPath);
+      if (existingMeta?.sha256?.toLowerCase() === checksumFromManifest && existingMeta?.tag === (manifest.tag || tag)) {
+        options.onProgress?.(`[pansou] \u5DF2\u662F\u6700\u65B0\u7248\u672C (${existingMeta.tag})`);
+        return { binaryPath: paths.binaryPath, source: "cached", meta: existingMeta, paths };
+      }
+    }
+    options.onProgress?.(`[pansou] \u6B63\u5728\u4E0B\u8F7D ${asset.assetName} \u5E76\u6821\u9A8C SHA-256...`);
+    const archiveBytes = await fetchVerifiedGithubResource(`${baseUrl}/${asset.assetName}`, {
+      fetchImpl: options.fetchImpl,
+      maxBytes: MAX_PANSOU_ARCHIVE_BYTES,
+      timeoutMs
+    });
+    const actualSha256 = createHash3("sha256").update(archiveBytes).digest("hex").toLowerCase();
+    if (actualSha256 !== checksumFromManifest) {
+      throw new Error(
+        `PanSou archive SHA-256 mismatch for ${asset.assetName}: expected ${checksumFromManifest}, got ${actualSha256}`
+      );
+    }
+    mkdirSync2(paths.binDir, { recursive: true });
+    mkdirSync2(paths.cacheDir, { recursive: true });
+    const archiveTmpDir = mkdtempSync(join2(tmpdir(), "starfire-pansou-dl-"));
+    const archivePath = join2(archiveTmpDir, asset.assetName);
+    try {
+      writeFileSync2(archivePath, archiveBytes);
+      extractVerifiedArchive(archivePath, asset.archiveType, asset.binaryName, paths.binaryPath);
+    } finally {
+      rmSync(archiveTmpDir, { recursive: true, force: true });
+    }
+    const sanitizedDefaultPlugins = Array.isArray(manifest.defaultPlugins) ? manifest.defaultPlugins.filter(
+      (x) => typeof x === "string" && PLUGIN_NAME_RE2.test(x.trim())
+    ) : void 0;
+    const meta = {
+      schemaVersion: 1,
+      tag: manifest.tag || tag,
+      upstreamCommit: manifest.upstreamCommit,
+      sha256: actualSha256,
+      platform: asset.platform,
+      arch: asset.arch,
+      installedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      defaultPlugins: sanitizedDefaultPlugins && sanitizedDefaultPlugins.length > 0 ? sanitizedDefaultPlugins : void 0
+    };
+    writeBinaryMetaAtomic(paths.metaPath, meta);
+    options.onProgress?.(`[pansou] \u5DF2\u5B89\u88C5\u81F3 ${paths.binaryPath} (${meta.tag})`);
+    return { binaryPath: paths.binaryPath, source: "downloaded", meta, paths };
+  })();
+  downloadMutexByPath.set(inflightKey, job);
+  try {
+    return await job;
+  } finally {
+    if (downloadMutexByPath.get(inflightKey) === job) {
+      downloadMutexByPath.delete(inflightKey);
+    }
+  }
+}
+function buildPanSouChildEnv(options) {
+  const srcEnv = options.baseEnv ?? process.env;
+  const childEnv = {};
+  for (const key of SAFE_SYSTEM_ENV_KEYS) {
+    const val = srcEnv[key];
+    if (typeof val === "string" && val.length > 0) {
+      childEnv[key] = val;
+    }
+  }
+  const plugins = options.enabledPlugins && options.enabledPlugins.length > 0 ? options.enabledPlugins : DEFAULT_PANSOU_ENABLED_PLUGINS;
+  childEnv.TZ = "Asia/Shanghai";
+  childEnv.GIN_MODE = "release";
+  childEnv.HOST = "127.0.0.1";
+  childEnv.PORT = String(options.port);
+  childEnv.PANSOU_HOST = "127.0.0.1";
+  childEnv.PANSOU_PORT = String(options.port);
+  childEnv.CACHE_ENABLED = "true";
+  childEnv.CACHE_PATH = options.cacheDir;
+  childEnv.ASYNC_PLUGIN_ENABLED = "true";
+  childEnv.ENABLED_PLUGINS = plugins.join(",");
+  if (options.proxyUrl) {
+    childEnv.PROXY = options.proxyUrl;
+  }
+  return childEnv;
+}
+function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === "string") {
+        srv.close(() => reject(new Error("Failed to allocate ephemeral loopback port")));
+        return;
+      }
+      const port = addr.port;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
+function appendBounded(current, chunk, limit = MAX_OUTPUT_TAIL_CHARS) {
+  const next = current + chunk;
+  return next.length > limit ? next.slice(next.length - limit) : next;
+}
+var ManagedPanSouRunner = class {
+  defaultConfig;
+  fetchImpl;
+  startupTimeoutMs;
+  onProgress;
+  child = null;
+  port = null;
+  childReady = false;
+  startInFlight = null;
+  inFlightRequests = 0;
+  idleTimer = null;
+  stopping = null;
+  stopEpoch = 0;
+  lastStartupMs;
+  lastBinaryMeta;
+  constructor(options) {
+    this.defaultConfig = options.config;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_PANSOU_STARTUP_TIMEOUT_MS;
+    this.onProgress = options.onProgress;
+  }
+  resolveConfig(override) {
+    return override ?? this.defaultConfig;
+  }
+  clearIdleTimer() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+  scheduleIdleStop(idleTtlMs) {
+    this.clearIdleTimer();
+    if (idleTtlMs <= 0) return;
+    if (this.inFlightRequests > 0) return;
+    if (!this.child) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.inFlightRequests === 0) {
+        void this.stop();
+      }
+    }, idleTtlMs);
+    this.idleTimer.unref();
+  }
+  isChildAlive() {
+    return Boolean(
+      this.childReady && this.child && this.child.exitCode === null && !this.child.killed && this.port !== null
+    );
+  }
+  async ensureBinary(options) {
+    const cfg = this.resolveConfig(options?.configOverride);
+    const ensured = await ensurePanSouBinary({
+      dataDir: cfg.dataDir,
+      explicitBinaryPath: options?.forceUpdate || options?.checkForUpdate ? void 0 : cfg.pansouBinaryPath,
+      releaseRepo: cfg.pansouReleaseRepo,
+      releaseTag: options?.releaseTag ?? cfg.pansouReleaseTag,
+      autoDownload: cfg.pansouAutoDownload,
+      forceUpdate: options?.forceUpdate,
+      checkForUpdate: options?.checkForUpdate,
+      fetchImpl: this.fetchImpl,
+      onProgress: this.onProgress
+    });
+    if (ensured.meta) {
+      this.lastBinaryMeta = ensured.meta;
+    }
+    return ensured;
+  }
+  async ensureStarted(configOverride) {
+    const cfg = this.resolveConfig(configOverride);
+    if (this.stopping) {
+      await this.stopping;
+    }
+    if (this.startInFlight) {
+      return this.startInFlight;
+    }
+    if (this.isChildAlive()) {
+      this.clearIdleTimer();
+      return {
+        baseUrl: `http://127.0.0.1:${this.port}`,
+        port: this.port,
+        startupMs: this.lastStartupMs ?? 0
+      };
+    }
+    const startPromise = this.spawnAndWaitHealthy(cfg);
+    this.startInFlight = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.startInFlight === startPromise) {
+        this.startInFlight = null;
+      }
+    }
+  }
+  async spawnAndWaitHealthy(cfg) {
+    const myEpoch = this.stopEpoch;
+    const ensured = await this.ensureBinary({ configOverride: cfg });
+    if (this.stopEpoch !== myEpoch) {
+      throw new Error("Built-in PanSou startup aborted by stop()");
+    }
+    mkdirSync2(ensured.paths.cacheDir, { recursive: true });
+    const plugins = cfg.pansouEnabledPlugins && cfg.pansouEnabledPlugins.length > 0 ? cfg.pansouEnabledPlugins : ensured.meta?.defaultPlugins && ensured.meta.defaultPlugins.length > 0 ? ensured.meta.defaultPlugins : DEFAULT_PANSOU_ENABLED_PLUGINS;
+    let lastError;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const startMs = Date.now();
+      const port = await allocateLoopbackPort();
+      if (this.stopEpoch !== myEpoch) {
+        throw new Error("Built-in PanSou startup aborted by stop()");
+      }
+      const childEnv = buildPanSouChildEnv({
+        port,
+        cacheDir: ensured.paths.cacheDir,
+        enabledPlugins: plugins,
+        proxyUrl: cfg.pansouProxy
+      });
+      const proc = spawn2(ensured.binaryPath, [], {
+        cwd: ensured.paths.cacheDir,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let outputTail = "";
+      let spawnError;
+      let exited = false;
+      let exitCode = null;
+      let exitSignal = null;
+      proc.stdout?.on("data", (chunk) => {
+        outputTail = appendBounded(outputTail, chunk.toString());
+      });
+      proc.stderr?.on("data", (chunk) => {
+        outputTail = appendBounded(outputTail, chunk.toString());
+      });
+      proc.once("error", (err) => {
+        spawnError = err;
+      });
+      proc.once("exit", (code, signal) => {
+        exited = true;
+        exitCode = code;
+        exitSignal = signal;
+        if (this.child === proc) {
+          this.child = null;
+          this.port = null;
+          this.childReady = false;
+          this.clearIdleTimer();
+        }
+      });
+      this.child = proc;
+      this.port = port;
+      this.childReady = false;
+      const healthUrl = `http://127.0.0.1:${port}/api/health`;
+      const deadline = Date.now() + this.startupTimeoutMs;
+      let ready = false;
+      let lastHealthError = "";
+      while (Date.now() < deadline) {
+        if (spawnError) break;
+        if (exited) break;
+        try {
+          const res = await fetch(healthUrl, {
+            method: "GET",
+            signal: AbortSignal.timeout(500)
+          });
+          if (res.ok) {
+            ready = true;
+            break;
+          }
+          lastHealthError = `HTTP ${res.status}`;
+        } catch (err) {
+          const e = err;
+          lastHealthError = e.cause?.message || e.message || String(err);
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (ready) {
+        if (this.stopEpoch !== myEpoch) {
+          await this.terminateProcess(proc);
+          if (this.child === proc) {
+            this.child = null;
+            this.port = null;
+            this.childReady = false;
+          }
+          throw new Error("Built-in PanSou startup aborted by stop()");
+        }
+        this.childReady = true;
+        const startupMs = Date.now() - startMs;
+        this.lastStartupMs = startupMs;
+        return { baseUrl: `http://127.0.0.1:${port}`, port, startupMs };
+      }
+      await this.terminateProcess(proc);
+      if (this.child === proc) {
+        this.child = null;
+        this.port = null;
+      }
+      const redactedTail = redactString(outputTail.trim());
+      const bindConflict = /address already in use|EADDRINUSE/i.test(redactedTail);
+      if (bindConflict && attempt < 3) {
+        continue;
+      }
+      const reason = spawnError ? spawnError.message : exited ? `exited unexpectedly (code=${exitCode}, signal=${exitSignal})` : `health check timed out after ${this.startupTimeoutMs}ms${lastHealthError ? ` (last error: ${redactString(lastHealthError)})` : ""}`;
+      lastError = new Error(
+        redactString(
+          `Built-in PanSou failed to start: ${reason}${redactedTail ? ` | output: ${redactedTail}` : ""}`
+        )
+      );
+      break;
+    }
+    throw lastError ?? new Error("Built-in PanSou failed to start");
+  }
+  async terminateProcess(proc) {
+    if (proc.exitCode !== null) return;
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
+        clearTimeout(hardTimer);
+        resolve();
+      };
+      proc.once("exit", done);
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        done();
+        return;
+      }
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null) {
+          try {
+            proc.kill("SIGKILL");
+          } catch {
+          }
+        }
+      }, 2e3);
+      killTimer.unref();
+      const hardTimer = setTimeout(done, 3e3);
+      hardTimer.unref();
+    });
+  }
+  async stop() {
+    this.stopEpoch += 1;
+    this.clearIdleTimer();
+    if (this.stopping) {
+      return this.stopping;
+    }
+    const proc = this.child;
+    this.child = null;
+    this.port = null;
+    this.childReady = false;
+    if (!proc) return;
+    const stopJob = this.terminateProcess(proc).finally(() => {
+      if (this.stopping === stopJob) {
+        this.stopping = null;
+      }
+    });
+    this.stopping = stopJob;
+    return stopJob;
+  }
+  async search(keywords, options = {}) {
+    const primaryKeyword = keywords[0]?.trim();
+    if (!primaryKeyword) return [];
+    const cfg = this.resolveConfig(options.configOverride);
+    const timeoutMs = options.timeoutMs ?? cfg.pansouTimeoutMs;
+    const effectiveIdleTtlMs = options.oneshot ? 0 : cfg.pansouIdleTtlMs;
+    this.inFlightRequests += 1;
+    this.clearIdleTimer();
+    try {
+      const { baseUrl } = await this.ensureStarted(cfg);
+      const endpoint = `${baseUrl}/api/search`;
+      const body = {
+        kw: primaryKeyword,
+        res: "merge"
+      };
+      if (options.cloudTypes && options.cloudTypes.length > 0) {
+        body.cloud_types = options.cloudTypes;
+      }
+      if (options.forceRefresh) {
+        body.refresh = true;
+      }
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      if (!res.ok) {
+        throw new Error(`Built-in PanSou API returned HTTP ${res.status}`);
+      }
+      const payload = await res.json();
+      return parsePanSouResponse(payload, "pansou-managed");
+    } finally {
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+      if (this.inFlightRequests === 0) {
+        if (effectiveIdleTtlMs === 0) {
+          await this.stop();
+        } else {
+          this.scheduleIdleStop(effectiveIdleTtlMs);
+        }
+      }
+    }
+  }
+  async doctor(configOverride) {
+    const cfg = this.resolveConfig(configOverride);
+    const wasRunning = this.isChildAlive();
+    const ensured = await this.ensureBinary({ configOverride: cfg });
+    try {
+      const started = await this.ensureStarted(cfg);
+      const res = await fetch(`${started.baseUrl}/api/health`, {
+        method: "GET",
+        signal: AbortSignal.timeout(5e3)
+      });
+      if (!res.ok) {
+        throw new Error(`Health check returned HTTP ${res.status}`);
+      }
+      const health = await res.json();
+      return {
+        ok: true,
+        binaryPath: ensured.binaryPath,
+        binarySource: ensured.source,
+        startupMs: started.startupMs,
+        health,
+        proxyConfigured: Boolean(cfg.pansouProxy),
+        cacheDir: ensured.paths.cacheDir,
+        meta: ensured.meta
+      };
+    } finally {
+      if (!wasRunning) {
+        if (this.inFlightRequests === 0) {
+          await this.stop();
+        } else {
+          this.scheduleIdleStop(cfg.pansouIdleTtlMs);
+        }
+      }
+    }
+  }
+  getStatus(configOverride) {
+    const cfg = this.resolveConfig(configOverride);
+    const paths = getPanSouPaths(cfg.dataDir);
+    const custom3 = cfg.pansouBinaryPath?.trim();
+    const binarySource = custom3 && existsSync3(custom3) ? "custom" : existsSync3(paths.binaryPath) ? "cached" : "missing";
+    const binaryPath = custom3 && binarySource === "custom" ? custom3 : paths.binaryPath;
+    const meta = this.lastBinaryMeta ?? readBinaryMeta(paths.metaPath);
+    return {
+      binaryInstalled: binarySource !== "missing",
+      binarySource,
+      binaryPath,
+      cacheDir: paths.cacheDir,
+      running: this.isChildAlive(),
+      pid: this.child?.pid ?? null,
+      port: this.port,
+      idleTtlMs: cfg.pansouIdleTtlMs,
+      proxyConfigured: Boolean(cfg.pansouProxy),
+      releaseRepo: cfg.pansouReleaseRepo,
+      releaseTag: cfg.pansouReleaseTag,
+      meta,
+      lastStartupMs: this.lastStartupMs
+    };
+  }
+};
+var ManagedPanSouProvider = class {
+  name = "pansou-managed";
+  runner;
+  timeoutMs;
+  configOverride;
+  constructor(runner, options = {}) {
+    this.runner = runner;
+    this.timeoutMs = options.timeoutMs;
+    this.configOverride = options.configOverride;
+  }
+  async search(keywords) {
+    return this.runner.search(keywords, {
+      timeoutMs: this.timeoutMs,
+      configOverride: this.configOverride
+    });
+  }
+};
+
 // src/storage/series-folders.ts
-import { existsSync as existsSync3, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, writeFileSync as writeFileSync2 } from "node:fs";
-import { join as join2 } from "node:path";
+import { existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { join as join3 } from "node:path";
 var STORE_FILENAME = "series-folders.json";
 var MAX_ENTRIES = 500;
 var MAX_EPISODES_PER_ENTRY = 500;
@@ -28470,15 +29582,15 @@ function entryMatchesSeries(entry, lookup) {
 var SeriesFolderStore = class {
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = dataDir ? join2(dataDir, STORE_FILENAME) : void 0;
+    this.filePath = dataDir ? join3(dataDir, STORE_FILENAME) : void 0;
     this.memoryEntries = this.loadFromDisk();
   }
   filePath;
   memoryEntries = [];
   loadFromDisk() {
-    if (!this.filePath || !existsSync3(this.filePath)) return [];
+    if (!this.filePath || !existsSync4(this.filePath)) return [];
     try {
-      const raw = JSON.parse(readFileSync2(this.filePath, "utf8"));
+      const raw = JSON.parse(readFileSync3(this.filePath, "utf8"));
       if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) return [];
       return raw.entries.filter(
         (e) => Boolean(e) && typeof e === "object" && typeof e.seriesTitle === "string" && typeof e.targetCid === "string" && /^\d+$/.test(e.targetCid) && typeof e.folderPath === "string" && typeof e.seasonNumber === "number" && Number.isInteger(e.seasonNumber) && e.seasonNumber >= 0
@@ -28508,12 +29620,12 @@ var SeriesFolderStore = class {
     const trimmed = [...entries].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, MAX_ENTRIES);
     this.memoryEntries = trimmed;
     if (!this.filePath || !this.dataDir) return;
-    mkdirSync2(this.dataDir, { recursive: true });
+    mkdirSync3(this.dataDir, { recursive: true });
     const tmpPath = `${this.filePath}.tmp.${process.pid}`;
     const payload = { version: 1, entries: trimmed };
-    writeFileSync2(tmpPath, `${JSON.stringify(payload, null, 2)}
+    writeFileSync3(tmpPath, `${JSON.stringify(payload, null, 2)}
 `, "utf8");
-    renameSync2(tmpPath, this.filePath);
+    renameSync3(tmpPath, this.filePath);
   }
   getCurrentEntries() {
     if (this.filePath) {
@@ -28767,7 +29879,7 @@ function formatCliMarkdownResults(result) {
   }
   if (result.usedDemoMode) {
     lines.push(
-      "\n> [!NOTE]\n> \u5F53\u524D\u672A\u914D\u7F6E `PANSOU_BASE_URL`\uFF0C\u6B63\u5728\u4F7F\u7528\u5185\u7F6E\u786E\u5B9A\u6027\u6F14\u793A\u6E90\uFF08`demo-fixture`\uFF09\u3002\u914D\u7F6E\u81EA\u5EFA PanSou \u540E\u5373\u53EF\u68C0\u7D22\u771F\u5B9E\u7F51\u76D8\u4E0E\u78C1\u529B\u8D44\u6E90\u3002"
+      "\n> [!NOTE]\n> \u5F53\u524D\u542F\u7528\u4E86\u6F14\u793A\u6A21\u5F0F\uFF08`STARFIRE_PANSOU_MODE=demo`\uFF09\uFF0C\u4EE5\u4E0B\u7ED3\u679C\u6765\u81EA\u5185\u7F6E\u786E\u5B9A\u6027\u6F14\u793A\u6E90\uFF08`demo-fixture`\uFF09\u3002\u79FB\u9664\u8BE5\u914D\u7F6E\u5373\u53EF\u81EA\u52A8\u5207\u6362\u81F3\u5185\u7F6E\u6309\u9700 PanSou CLI\uFF08\u514D Docker\uFF09\u68C0\u7D22\u771F\u5B9E\u7F51\u76D8\u4E0E\u78C1\u529B\u8D44\u6E90\u3002"
     );
   }
   if (result.providerErrors.length > 0) {
@@ -29242,7 +30354,7 @@ function renderResultsCardHtml(initialPayload) {
           : '';
 
         const demoBanner = data.usedDemoMode
-          ? '<div class="banner">\u5F53\u524D\u4E3A\u672C\u5730\u786E\u5B9A\u6027\u6F14\u793A\u6A21\u5F0F\uFF08\u672A\u914D\u7F6E PANSOU_BASE_URL\uFF09\u3002\u70B9\u51FB\u8F6C\u5B58\u6309\u94AE\u5C06\u901A\u8FC7 MCP \u5DE5\u5177\u89E6\u53D1\u4EBA\u5DE5\u5BA1\u6279\u95E8\u7981\u3002</div>'
+          ? '<div class="banner">\u5F53\u524D\u542F\u7528\u4E86\u6F14\u793A\u6A21\u5F0F\uFF08STARFIRE_PANSOU_MODE=demo\uFF09\u3002\u79FB\u9664\u8BE5\u914D\u7F6E\u5373\u53EF\u81EA\u52A8\u5207\u6362\u81F3\u5185\u7F6E\u6309\u9700 PanSou CLI\uFF08\u514D Docker\uFF09\u3002</div>'
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];
@@ -29498,10 +30610,21 @@ function createMediaFinderServer(deps = {}) {
     fetchImpl
   });
   const metadataService = new MetadataService(tmdb, bangumi, niche);
+  const managedPanSouRunner = deps.managedPanSouRunner ?? new ManagedPanSouRunner({ config: config2, fetchImpl });
   function buildProvidersFromConfig(cfg) {
     if (deps.providers) return deps.providers;
+    if (cfg.pansouMode === "demo") {
+      return [new DemoFixtureProvider()];
+    }
     const configured = [];
-    if (cfg.pansouBaseUrl) {
+    if (cfg.pansouMode === "managed") {
+      configured.push(
+        new ManagedPanSouProvider(managedPanSouRunner, {
+          timeoutMs: cfg.pansouTimeoutMs,
+          configOverride: cfg
+        })
+      );
+    } else if (cfg.pansouBaseUrl) {
       configured.push(
         new PanSouProvider({
           baseUrl: cfg.pansouBaseUrl,
@@ -29531,6 +30654,16 @@ function createMediaFinderServer(deps = {}) {
     const mergedLabel = fileCfg.pan115DefaultFolderLabel ?? deps.config.pan115DefaultFolderLabel ?? (mergedCid === "0" ? "/" : void 0);
     return {
       ...deps.config,
+      pansouMode: fileCfg.pansouMode ?? deps.config.pansouMode,
+      pansouBaseUrl: fileCfg.pansouBaseUrl ?? deps.config.pansouBaseUrl,
+      pansouBinaryPath: fileCfg.pansouBinaryPath ?? deps.config.pansouBinaryPath,
+      pansouReleaseRepo: fileCfg.pansouReleaseRepo ?? deps.config.pansouReleaseRepo,
+      pansouReleaseTag: fileCfg.pansouReleaseTag ?? deps.config.pansouReleaseTag,
+      pansouTimeoutMs: fileCfg.pansouTimeoutMs ?? deps.config.pansouTimeoutMs,
+      pansouIdleTtlMs: fileCfg.pansouIdleTtlMs ?? deps.config.pansouIdleTtlMs,
+      pansouEnabledPlugins: fileCfg.pansouEnabledPlugins ?? deps.config.pansouEnabledPlugins,
+      pansouProxy: fileCfg.pansouProxy ?? deps.config.pansouProxy,
+      customSearchProviders: fileCfg.customSearchProviders ?? deps.config.customSearchProviders,
       pan115DefaultCid: mergedCid,
       pan115RootConfigured: mergedConfigured,
       pan115DefaultFolderLabel: mergedLabel
@@ -30737,9 +31870,11 @@ ${JSON.stringify(safeResult, null, 2)}
         keychainService: activeCfg.keychainServiceName,
         credentials: secretStatus,
         providers: {
-          pansouConfigured: Boolean(activeCfg.pansouBaseUrl),
+          pansouMode: activeCfg.pansouMode,
+          pansouConfigured: activeCfg.pansouMode === "managed" || Boolean(activeCfg.pansouBaseUrl) || activeCfg.customSearchProviders.length > 0,
           pansouBaseUrl: activeCfg.pansouBaseUrl ?? null,
-          usingDemoMode: !activeCfg.pansouBaseUrl && activeCfg.customSearchProviders.length === 0,
+          usingDemoMode: activeCfg.pansouMode === "demo",
+          managedPanSou: managedPanSouRunner.getStatus(activeCfg),
           nicheProviderEnabled: config2.enableNicheProvider,
           bangumiUserAgent: config2.bangumiUserAgent
         },
@@ -30768,6 +31903,7 @@ ${JSON.stringify(safeResult, null, 2)}
     server,
     metadataService,
     searchAggregator,
+    managedPanSouRunner,
     pan115Adapter,
     pan115AuthManager,
     baiduAdapter,
@@ -30779,14 +31915,17 @@ ${JSON.stringify(safeResult, null, 2)}
 
 // src/index.ts
 async function main() {
-  const { server, pan115AuthManager } = createMediaFinderServer();
+  const { server, pan115AuthManager, managedPanSouRunner } = createMediaFinderServer();
   let shuttingDown = false;
   const shutdown = async (exitCode) => {
     if (shuttingDown) return;
     shuttingDown = true;
     try {
       await Promise.race([
-        pan115AuthManager.closeActiveSession(),
+        Promise.allSettled([
+          pan115AuthManager.closeActiveSession(),
+          managedPanSouRunner.stop()
+        ]),
         new Promise((resolve) => {
           const t = setTimeout(resolve, 3e3);
           t.unref();

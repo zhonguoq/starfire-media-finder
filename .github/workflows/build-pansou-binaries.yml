@@ -1,0 +1,181 @@
+name: Build Multi-Platform PanSou Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Git ref (branch, tag, or commit SHA) of fish2018/pansou"
+        required: false
+        default: "main"
+      release_tag:
+        description: "Target GitHub release tag"
+        required: false
+        default: "pansou-bin-latest"
+  schedule:
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone upstream fish2018/pansou
+        shell: bash
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${UPSTREAM_REF}" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "${UPSTREAM_REF}" == -* ]] || [[ "${UPSTREAM_REF}" == *..* ]]; then
+            echo "Invalid upstream_ref: ${UPSTREAM_REF}" >&2
+            exit 1
+          fi
+          rm -rf upstream-pansou
+          git clone --depth 1 --branch "${UPSTREAM_REF}" -- https://github.com/fish2018/pansou.git upstream-pansou || {
+            git clone -- https://github.com/fish2018/pansou.git upstream-pansou
+            git -C upstream-pansou checkout --detach "${UPSTREAM_REF}"
+          }
+          UPSTREAM_COMMIT=$(git -C upstream-pansou rev-parse HEAD)
+          echo "UPSTREAM_COMMIT=${UPSTREAM_COMMIT}" >> "${GITHUB_ENV}"
+          echo "Cloned fish2018/pansou @ ${UPSTREAM_COMMIT}"
+
+      - name: Setup Go toolchain matching upstream go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream-pansou/go.mod
+          cache: true
+          cache-dependency-path: upstream-pansou/go.sum
+        env:
+          GOTOOLCHAIN: auto
+
+      - name: Cross-compile CGO_ENABLED=0 binaries for 5 platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-pansou
+          cd upstream-pansou
+          go version
+
+          build_tar() {
+            local goos="$1"
+            local goarch="$2"
+            local key="$3"
+            local stage="../stage-${key}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            echo "Building ${key} (${goos}/${goarch})..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" -o "${stage}/pansou" .
+            tar -C "${stage}" -czf "../dist-pansou/pansou-${key}.tar.gz" pansou
+            rm -rf "${stage}"
+          }
+
+          build_zip() {
+            local goos="$1"
+            local goarch="$2"
+            local key="$3"
+            local stage="../stage-${key}"
+            rm -rf "${stage}"
+            mkdir -p "${stage}"
+            echo "Building ${key} (${goos}/${goarch})..."
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" -o "${stage}/pansou.exe" .
+            (cd "${stage}" && zip -q "../dist-pansou/pansou-${key}.zip" pansou.exe)
+            rm -rf "${stage}"
+          }
+
+          build_tar darwin arm64 darwin-arm64
+          build_tar darwin amd64 darwin-x64
+          build_tar linux amd64 linux-x64
+          build_tar linux arm64 linux-arm64
+          build_zip windows amd64 win32-x64
+
+      - name: Smoke-test linux-x64 binary /api/health
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p smoke-dir
+          tar -C smoke-dir -xzf dist-pansou/pansou-linux-x64.tar.gz
+          chmod +x smoke-dir/pansou
+          HOST=127.0.0.1 PORT=18888 PANSOU_HOST=127.0.0.1 PANSOU_PORT=18888 \
+            CACHE_ENABLED=false ASYNC_PLUGIN_ENABLED=false GIN_MODE=release \
+            ./smoke-dir/pansou > smoke-dir/out.log 2>&1 &
+          PID=$!
+          trap 'kill "${PID}" 2>/dev/null || true; wait "${PID}" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18888/api/health > smoke-dir/health.json 2>/dev/null; then
+              echo "Smoke test PASSED on attempt ${i}:"
+              cat smoke-dir/health.json
+              echo ""
+              exit 0
+            fi
+            if ! kill -0 "${PID}" 2>/dev/null; then
+              echo "PanSou exited prematurely! Logs:"
+              cat smoke-dir/out.log
+              exit 1
+            fi
+            sleep 0.25
+          done
+          echo "Smoke test timed out! Logs:"
+          cat smoke-dir/out.log
+          exit 1
+
+      - name: Generate checksums.txt and manifest.json
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || 'pansou-bin-latest' }}
+        run: |
+          set -euo pipefail
+          (cd dist-pansou && sha256sum pansou-*.tar.gz pansou-*.zip > checksums.txt)
+          cat dist-pansou/checksums.txt
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const crypto = require("node:crypto");
+            const dir = "dist-pansou";
+            const mapping = {
+              "darwin-arm64": "pansou-darwin-arm64.tar.gz",
+              "darwin-x64": "pansou-darwin-x64.tar.gz",
+              "linux-x64": "pansou-linux-x64.tar.gz",
+              "linux-arm64": "pansou-linux-arm64.tar.gz",
+              "win32-x64": "pansou-win32-x64.zip"
+            };
+            const assets = {};
+            for (const [key, filename] of Object.entries(mapping)) {
+              const buf = fs.readFileSync(path.join(dir, filename));
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              assets[key] = { filename, sha256, size: buf.byteLength };
+            }
+            const manifest = {
+              schemaVersion: 1,
+              tag: process.env.RELEASE_TAG,
+              upstreamRepo: "fish2018/pansou",
+              upstreamCommit: process.env.UPSTREAM_COMMIT,
+              builtAt: new Date().toISOString(),
+              assets
+            };
+            fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+          '
+          cat dist-pansou/manifest.json
+
+      - name: Publish rolling PanSou binaries release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || 'pansou-bin-latest' }}
+          name: "PanSou Multi-Platform Binaries (Built-in CLI)"
+          make_latest: false
+          body: |
+            Automated `CGO_ENABLED=0` cross-compiled binaries from [`fish2018/pansou`](https://github.com/fish2018/pansou) (`${{ env.UPSTREAM_COMMIT }}`, MIT License) for Starfire Media Finder's zero-Docker on-demand PanSou CLI.
+
+            Verified automatically via `/api/health` smoke test in CI. All archives are verified with SHA-256 against `manifest.json` and `checksums.txt` before installation.
+          files: |
+            dist-pansou/pansou-darwin-arm64.tar.gz
+            dist-pansou/pansou-darwin-x64.tar.gz
+            dist-pansou/pansou-linux-x64.tar.gz
+            dist-pansou/pansou-linux-arm64.tar.gz
+            dist-pansou/pansou-win32-x64.zip
+            dist-pansou/checksums.txt
+            dist-pansou/manifest.json

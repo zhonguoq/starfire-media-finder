@@ -40,18 +40,59 @@ function isPrivateOrReservedIpv6(ip: string): boolean {
   if (normalized.startsWith("fe80:")) return true; // Link-local
   if (normalized.startsWith("::ffff:")) {
     const mapped = normalized.slice("::ffff:".length);
-    return isPrivateOrReservedIpv4(mapped);
+    if (mapped.includes(".")) {
+      return isPrivateOrReservedIpv4(mapped);
+    }
+    const parts = mapped.split(":");
+    if (parts.length === 2) {
+      const hi = Number.parseInt(parts[0]!, 16);
+      const lo = Number.parseInt(parts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateOrReservedIpv4(ipv4);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function normalizeHostForCheck(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+}
+
+export function isCloudMetadataHost(hostname: string): boolean {
+  const clean = normalizeHostForCheck(hostname);
+  if (!clean) return false;
+  if (clean === "metadata.google.internal" || clean === "metadata") return true;
+  const ipVersion = isIP(clean);
+  if (ipVersion === 4) {
+    const [a, b] = clean.split(".").map(Number);
+    return a === 169 && b === 254;
+  }
+  if (ipVersion === 6 && clean.startsWith("::ffff:")) {
+    const mapped = clean.slice("::ffff:".length);
+    if (mapped.includes(".")) {
+      return isCloudMetadataHost(mapped);
+    }
+    const parts = mapped.split(":");
+    if (parts.length === 2) {
+      const hi = Number.parseInt(parts[0]!, 16);
+      const lo = Number.parseInt(parts[1]!, 16);
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return ((hi >> 8) & 0xff) === 169 && (hi & 0xff) === 254;
+      }
+    }
   }
   return false;
 }
 
 export function isPrivateIpOrLoopbackHost(hostname: string): boolean {
-  const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const clean = normalizeHostForCheck(hostname);
   if (
     clean === "localhost" ||
     clean.endsWith(".localhost") ||
-    clean === "metadata.google.internal" ||
-    clean === "metadata"
+    isCloudMetadataHost(clean)
   ) {
     return true;
   }
@@ -73,8 +114,12 @@ export function assertSafeOutboundUrl(rawUrl: string, options: UrlValidationOpti
     throw new Error(`Invalid outbound URL: ${rawUrl}`);
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-  const allowLocalHosts = (options.allowLocalHosts ?? []).map((h) => h.toLowerCase());
+  if (parsed.username || parsed.password) {
+    throw new Error("SSRF Guard blocked outbound URL containing embedded credentials");
+  }
+
+  const hostname = normalizeHostForCheck(parsed.hostname);
+  const allowLocalHosts = (options.allowLocalHosts ?? []).map((h) => normalizeHostForCheck(h));
   const isExplicitlyAllowedLocal = allowLocalHosts.includes(hostname);
 
   if (parsed.protocol !== "https:") {

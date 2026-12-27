@@ -16,6 +16,11 @@
       "label": "secrets-cli.mjs",
       "entry": "src/cli/secrets.ts",
       "outfile": "plugins/starfire-media-finder/scripts/secrets-cli.mjs"
+    },
+    {
+      "label": "pansou-cli.mjs",
+      "entry": "src/cli/pansou.ts",
+      "outfile": "plugins/starfire-media-finder/scripts/pansou-cli.mjs"
     }
   ],
   "watchAssetDirs": [".", "skills/media-find", "rules", "scripts"],
