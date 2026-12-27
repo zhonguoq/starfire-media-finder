@@ -28,6 +28,8 @@ export function parseMediaIntent(rawQuery: string): MediaIntent {
 
   // Extract season & episode (combined SxxEyy incremental/range phrases BEFORE plain SxxEyy!)
   let season: number | undefined;
+  let seasonFrom: number | undefined;
+  let seasonTo: number | undefined;
   let episode: number | undefined;
   let episodeFrom: number | undefined;
   let episodeTo: number | undefined;
@@ -76,12 +78,51 @@ export function parseMediaIntent(rawQuery: string): MediaIntent {
     episode = Number(seMatch[2]);
     working = working.replace(seMatch[0], " ");
   } else {
-    const sMatch = working.match(/\bs(\d{1,2})\b/i) ?? working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/);
-    if (sMatch?.[1]) {
-      const parsedS = parseChineseNumber(sMatch[1]);
-      if (parsedS && parsedS >= 1 && parsedS <= 30) {
-        season = parsedS;
-        working = working.replace(sMatch[0], " ");
+    // Check multi-season ranges BEFORE single season so "第一季到第四季" never collapses to season=1!
+    const multiSeasonRange =
+      working.match(/\bs0?(\d{1,2})\s*[-~至到]\s*s?0?(\d{1,2})\b/i) ??
+      working.match(
+        /第\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]?\s*[-~至到]\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]/
+      );
+    const allSeasonsMatch = !multiSeasonRange
+      ? working.match(/全\s*([一二三四五六七八九十两\d]{1,3})\s*季/)
+      : null;
+
+    if (multiSeasonRange?.[1] && multiSeasonRange?.[2]) {
+      const s1 = parseChineseNumber(multiSeasonRange[1]);
+      const s2 = parseChineseNumber(multiSeasonRange[2]);
+      if (s1 && s2 && s1 >= 1 && s2 >= s1 && s2 <= 30) {
+        if (s2 > s1) {
+          seasonFrom = s1;
+          seasonTo = s2;
+        } else {
+          season = s1;
+        }
+        working = working.replace(multiSeasonRange[0], " ");
+      }
+    } else if (allSeasonsMatch?.[1]) {
+      const totalS = parseChineseNumber(allSeasonsMatch[1]);
+      if (totalS && totalS >= 1 && totalS <= 30) {
+        if (totalS > 1) {
+          seasonFrom = 1;
+          seasonTo = totalS;
+        } else {
+          season = 1;
+        }
+        working = working.replace(allSeasonsMatch[0], " ");
+      }
+    } else {
+      const sMatch =
+        working.match(/\bs(\d{1,2})\b/i) ??
+        working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/) ??
+        working.match(/第\s*([一二三四五六1-6])\s*期/) ??
+        working.match(/\b(\d{1,2})(?:st|nd|rd|th)\s*season\b/i);
+      if (sMatch?.[1]) {
+        const parsedS = parseChineseNumber(sMatch[1]);
+        if (parsedS && parsedS >= 1 && parsedS <= 30) {
+          season = parsedS;
+          working = working.replace(sMatch[0], " ");
+        }
       }
     }
 
@@ -190,6 +231,8 @@ export function parseMediaIntent(rawQuery: string): MediaIntent {
     mediaType = "documentary";
   } else if (
     season !== undefined ||
+    seasonFrom !== undefined ||
+    seasonTo !== undefined ||
     episode !== undefined ||
     episodeFrom !== undefined ||
     episodeTo !== undefined ||
@@ -204,7 +247,7 @@ export function parseMediaIntent(rawQuery: string): MediaIntent {
   const cleanedTitle = working
     .replace(/(?:更新至|更至)\s*第?\s*\d{1,3}\s*[集话話]/g, " ")
     .replace(
-      /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕|所有的内容|所有内容|全部内容|更新的集数|最新集数|新集数|后面的|之后的|以后|之后)/gi,
+      /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|我想看|我要看|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|全部剧集|全部季|所有剧集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕|所有的内容|所有内容|全部内容|更新的集数|最新集数|新集数|后面的|之后的|以后|之后)/gi,
       " "
     )
     .replace(/[《》「」【】[\]()（）,，。！？!?:：/]+/g, " ")
@@ -217,6 +260,8 @@ export function parseMediaIntent(rawQuery: string): MediaIntent {
     mediaType,
     year,
     season,
+    seasonFrom,
+    seasonTo,
     episode,
     episodeFrom,
     episodeTo,

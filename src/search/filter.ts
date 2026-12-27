@@ -201,6 +201,7 @@ export function assessCandidateRisk(
 export interface FilterOptions {
   intent: MediaIntent;
   metadata: MediaMetadata | null;
+  extraReferenceTitles?: string[];
   sourceFilter?: ResourceSourceType[];
   minSimilarity?: number;
   maxResults?: number;
@@ -240,7 +241,8 @@ export function filterAndRankCandidates(
         options.intent.cleanedTitle,
         options.metadata?.title,
         options.metadata?.originalTitle,
-        ...(options.metadata?.aliases ?? [])
+        ...(options.metadata?.aliases ?? []),
+        ...(options.extraReferenceTitles ?? [])
       ].filter((s): s is string => Boolean(s && s.trim().length > 0))
     )
   );

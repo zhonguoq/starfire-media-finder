@@ -1,11 +1,16 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { SPECIALS_SEGMENT_RE } from "../search/series.js";
+import type { SeriesFolderKind } from "../types.js";
+
+export type { SeriesFolderKind };
 
 export interface RememberedSeriesFolder {
   externalId?: string;
   seriesTitle: string;
   aliases: string[];
   seasonNumber: number;
+  folderKind?: SeriesFolderKind;
   baseCid: string;
   targetCid: string;
   folderPath: string;
@@ -19,6 +24,33 @@ export interface SeriesFolderLookup {
   seriesTitle: string;
   aliases?: string[];
   seasonNumber?: number;
+  folderKind?: SeriesFolderKind;
+}
+
+const VALID_FOLDER_KINDS = new Set<SeriesFolderKind>(["season", "specials", "bundle"]);
+
+export function inferFolderKind(
+  seasonNumber: number,
+  folderPath?: string,
+  explicitKind?: SeriesFolderKind
+): SeriesFolderKind {
+  if (explicitKind && VALID_FOLDER_KINDS.has(explicitKind)) {
+    return explicitKind;
+  }
+  if (seasonNumber >= 1) {
+    return "season";
+  }
+  if (folderPath) {
+    const segments = folderPath
+      .split("/")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const tail = segments[segments.length - 1];
+    if (tail && SPECIALS_SEGMENT_RE.test(tail)) {
+      return "specials";
+    }
+  }
+  return "bundle";
 }
 
 interface SeriesFoldersFileSchema {
@@ -43,7 +75,7 @@ function isCanonicalExternalId(externalId?: string): boolean {
   return trimmed.length > 0 && !trimmed.startsWith("query:");
 }
 
-function entryMatchesSeries(
+export function entryMatchesSeries(
   entry: RememberedSeriesFolder,
   lookup: Pick<SeriesFolderLookup, "externalId" | "seriesTitle" | "aliases">
 ): boolean {
@@ -103,6 +135,7 @@ export class SeriesFolderStore {
             ? e.aliases.filter((a): a is string => typeof a === "string" && a.trim().length > 0).slice(0, 20)
             : [],
           seasonNumber: e.seasonNumber,
+          folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind),
           baseCid: typeof e.baseCid === "string" && /^\d+$/.test(e.baseCid) ? e.baseCid : "0",
           targetCid: e.targetCid,
           folderPath: e.folderPath,
@@ -153,17 +186,20 @@ export class SeriesFolderStore {
     const entries = this.getCurrentEntries();
     const targetSeason = lookup.seasonNumber;
     if (targetSeason === undefined) return undefined;
+    const targetKind = inferFolderKind(targetSeason, undefined, lookup.folderKind);
+
+    const matchesTarget = (e: RememberedSeriesFolder): boolean =>
+      e.seasonNumber === targetSeason &&
+      inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) === targetKind;
 
     // 1. Prefer canonical externalId match first
     if (isCanonicalExternalId(lookup.externalId)) {
-      const exact = entries.find(
-        (e) => e.seasonNumber === targetSeason && e.externalId === lookup.externalId
-      );
+      const exact = entries.find((e) => matchesTarget(e) && e.externalId === lookup.externalId);
       if (exact) return exact;
     }
 
     // 2. Fallback to normalized title / alias match
-    return entries.find((e) => e.seasonNumber === targetSeason && entryMatchesSeries(e, lookup));
+    return entries.find((e) => matchesTarget(e) && entryMatchesSeries(e, lookup));
   }
 
   findAllForSeries(
@@ -172,9 +208,14 @@ export class SeriesFolderStore {
     const entries = this.getCurrentEntries();
     const out = new Map<number, RememberedSeriesFolder>();
 
+    const isEligible = (e: RememberedSeriesFolder): boolean =>
+      inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) !==
+      "specials";
+
     // Prefer canonical externalId matches over title/alias matches
     for (const e of entries) {
       if (
+        isEligible(e) &&
         isCanonicalExternalId(lookup.externalId) &&
         e.externalId === lookup.externalId &&
         !out.has(e.seasonNumber)
@@ -183,20 +224,92 @@ export class SeriesFolderStore {
       }
     }
     for (const e of entries) {
-      if (!out.has(e.seasonNumber) && entryMatchesSeries(e, lookup)) {
+      if (isEligible(e) && !out.has(e.seasonNumber) && entryMatchesSeries(e, lookup)) {
         out.set(e.seasonNumber, e);
       }
     }
     return out;
   }
 
+  listAllForSeries(
+    lookup: Pick<SeriesFolderLookup, "externalId" | "seriesTitle" | "aliases">
+  ): RememberedSeriesFolder[] {
+    const entries = this.getCurrentEntries();
+    const byKey = new Map<string, RememberedSeriesFolder>();
+
+    const keyOf = (e: RememberedSeriesFolder): string =>
+      `${e.seasonNumber}:${inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)}`;
+
+    // Prefer canonical externalId matches over title/alias matches
+    for (const e of entries) {
+      const key = keyOf(e);
+      if (
+        isCanonicalExternalId(lookup.externalId) &&
+        e.externalId === lookup.externalId &&
+        !byKey.has(key)
+      ) {
+        byKey.set(key, {
+          ...e,
+          folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)
+        });
+      }
+    }
+    for (const e of entries) {
+      const key = keyOf(e);
+      if (!byKey.has(key) && entryMatchesSeries(e, lookup)) {
+        byKey.set(key, {
+          ...e,
+          folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)
+        });
+      }
+    }
+
+    const kindOrder: Record<SeriesFolderKind, number> = {
+      season: 0,
+      specials: 1,
+      bundle: 2
+    };
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ka = inferFolderKind(a.seasonNumber, a.relativeFolderPath ?? a.folderPath, a.folderKind);
+      const kb = inferFolderKind(b.seasonNumber, b.relativeFolderPath ?? b.folderPath, b.folderKind);
+      if (a.seasonNumber >= 1 && b.seasonNumber >= 1) return a.seasonNumber - b.seasonNumber;
+      if (a.seasonNumber >= 1) return -1;
+      if (b.seasonNumber >= 1) return 1;
+      return kindOrder[ka] - kindOrder[kb];
+    });
+  }
+
+  findByTargetCid(targetCid: string): RememberedSeriesFolder | undefined {
+    const cleanCid = targetCid.trim();
+    if (!cleanCid) return undefined;
+    const found = this.getCurrentEntries().find((e) => e.targetCid === cleanCid);
+    if (!found) return undefined;
+    return {
+      ...found,
+      folderKind: inferFolderKind(
+        found.seasonNumber,
+        found.relativeFolderPath ?? found.folderPath,
+        found.folderKind
+      )
+    };
+  }
+
   remember(record: Omit<RememberedSeriesFolder, "updatedAt">): RememberedSeriesFolder {
     if (!/^\d+$/.test(record.targetCid)) {
       throw new Error(`Invalid targetCid for series folder memory: ${record.targetCid}`);
     }
+    const targetKind = inferFolderKind(
+      record.seasonNumber,
+      record.relativeFolderPath ?? record.folderPath,
+      record.folderKind
+    );
     const entries = [...this.getCurrentEntries()];
     const existingIdx = entries.findIndex(
-      (e) => e.seasonNumber === record.seasonNumber && entryMatchesSeries(e, record)
+      (e) =>
+        e.seasonNumber === record.seasonNumber &&
+        inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) ===
+          targetKind &&
+        entryMatchesSeries(e, record)
     );
 
     const cleanAliases = Array.from(
@@ -229,6 +342,7 @@ export class SeriesFolderStore {
       seriesTitle: record.seriesTitle.trim(),
       aliases: cleanAliases,
       seasonNumber: record.seasonNumber,
+      folderKind: targetKind,
       baseCid: /^\d+$/.test(record.baseCid) ? record.baseCid : "0",
       targetCid: record.targetCid,
       folderPath: record.folderPath.trim(),

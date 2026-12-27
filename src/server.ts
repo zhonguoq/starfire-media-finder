@@ -17,19 +17,30 @@ import { SearchAggregator } from "./search/aggregator.js";
 import { assessCandidateRisk, normalizeUrlForDedup } from "./search/filter.js";
 import { ManagedPanSouProvider, ManagedPanSouRunner } from "./search/managed-pansou.js";
 import { DemoFixtureProvider, detectSourceType, PanSouProvider, type SearchProvider } from "./search/pansou.js";
-import { buildDisplayFolderPath, isEpisodeInTargetRange, parseSeriesInfo, sanitizeFolderSegment } from "./search/series.js";
-import { SeriesFolderStore } from "./storage/series-folders.js";
+import {
+  buildDisplayFolderPath,
+  extractSeasonNumberFromFolderPath,
+  isEpisodeInTargetRange,
+  parseSeriesInfo,
+  sanitizeFolderSegment,
+  SEASON_SEGMENT_RE,
+  SPECIALS_SEGMENT_RE,
+  stripTrailingSeasonFolderSegment
+} from "./search/series.js";
+import { entryMatchesSeries, inferFolderKind, SeriesFolderStore, type RememberedSeriesFolder } from "./storage/series-folders.js";
 import { OsKeychainSecretStore, type SecretStore } from "./security/keychain.js";
 import { redactString, redactUnknown } from "./security/redactor.js";
 import type {
   Pan115QrRemoteAccess,
   Pan115QrStatusSnapshot,
-  SearchAggregationResult
+  SearchAggregationResult,
+  SeriesFolderKind
 } from "./types.js";
 import { createProxyAwareFetch } from "./utils/http.js";
 import {
   formatBaiduFallbackMarkdown,
   formatCliMarkdownResults,
+  formatInlineCode,
   MCP_APP_MIME_TYPE,
   renderResultsCardHtml,
   RESULTS_CARD_RESOURCE_URI
@@ -409,7 +420,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.2.0"
+    version: "1.2.1"
   });
 
   // Register MCP App interactive HTML resource (io.modelcontextprotocol/ui)
@@ -480,9 +491,34 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     "Normalize media title, query PanSou/multi-source providers, deduplicate & risk-check candidates, and return CLI Markdown + MCP App UI card data.",
     {
       query: z.string().min(1).describe("Natural-language media request."),
+      canonicalTitle: z
+        .string()
+        .min(1)
+        .max(160)
+        .optional()
+        .describe("Optional Agent-extracted canonical title used for metadata resolution & ranking."),
+      aliases: z
+        .array(z.string().min(1).max(160))
+        .max(8)
+        .optional()
+        .describe("Optional Agent-extracted title aliases (original name, short name, romaji/English)."),
       mediaType: z.enum(["movie", "tv", "anime", "documentary", "niche", "unknown"]).optional(),
       year: z.number().int().min(1900).max(2035).optional(),
       season: z.number().int().min(1).max(99).optional(),
+      seasonFrom: z
+        .number()
+        .int()
+        .min(1)
+        .max(30)
+        .optional()
+        .describe("Optional starting season (inclusive) for multi-season requests."),
+      seasonTo: z
+        .number()
+        .int()
+        .min(1)
+        .max(30)
+        .optional()
+        .describe("Optional ending season (inclusive) for multi-season requests."),
       episodeFrom: z
         .number()
         .int()
@@ -497,6 +533,14 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         .max(500)
         .optional()
         .describe("Optional ending episode (inclusive) for incremental catch-up."),
+      searchKeywords: z
+        .array(z.string().min(1).max(160))
+        .min(1)
+        .max(5)
+        .optional()
+        .describe(
+          "Optional Agent-supplied search keywords (up to 5) queried concurrently per keyword and merged/deduplicated (e.g. ['ReZero 第一季', 'ReZero 第二季', 'ReZero 第四季', 'ReZero OVA'])."
+        ),
       preferredResolution: z.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: z.array(z.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
       maxResults: z.number().int().min(1).max(30).optional(),
@@ -509,17 +553,36 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           deps.config || deps.providers
             ? searchAggregator
             : new SearchAggregator(metadataService, buildProvidersFromConfig(activeCfg), pan115Inspector);
+        const buildLookup = (
+          metadata: SearchAggregationResult["metadata"],
+          intent: SearchAggregationResult["intent"]
+        ) => ({
+          externalId: metadata?.externalId,
+          seriesTitle: metadata?.title ?? args.canonicalTitle ?? intent.cleanedTitle,
+          aliases: [
+            intent.cleanedTitle,
+            ...(args.canonicalTitle ? [args.canonicalTitle] : []),
+            ...(args.aliases ?? []),
+            ...(metadata?.originalTitle ? [metadata.originalTitle] : []),
+            ...(metadata?.aliases ?? [])
+          ]
+        });
         const result = await activeAggregator.search(args, {
           lookupRememberedFolders: (metadata, intent) =>
-            seriesFolderStore.findAllForSeries({
-              externalId: metadata?.externalId,
-              seriesTitle: metadata?.title ?? intent.cleanedTitle,
-              aliases: [
-                intent.cleanedTitle,
-                ...(metadata?.originalTitle ? [metadata.originalTitle] : []),
-                ...(metadata?.aliases ?? [])
-              ]
-            }),
+            seriesFolderStore.findAllForSeries(buildLookup(metadata, intent)),
+          lookupAllRememberedFolders: (metadata, intent) =>
+            seriesFolderStore.listAllForSeries(buildLookup(metadata, intent)).map((e) => ({
+              seasonNumber: e.seasonNumber,
+              folderKind: inferFolderKind(
+                e.seasonNumber,
+                e.relativeFolderPath ?? e.folderPath,
+                e.folderKind
+              ),
+              targetCid: e.targetCid,
+              folderPath: e.folderPath,
+              relativeFolderPath: e.relativeFolderPath,
+              transferredEpisodes: e.transferredEpisodes
+            })),
           defaultRootLabel: activeCfg.pan115DefaultFolderLabel
         });
         const safeResult = redactUnknown(result);
@@ -805,10 +868,10 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     }
   );
 
-  // Tool 3f: Batch Season Pack Transfer to One 115 Folder (REQ-15, REQ-16 — gated by PreToolUse force_ask)
+  // Tool 3f: Batch Season Pack Transfer (Single or Multi-Season Per-Folder Routing) (REQ-15, REQ-16, REQ-21 — gated by PreToolUse force_ask)
   server.tool(
     "save_115_season_pack",
-    "Ensure/create a single 115 season folder and batch-transfer an organized season pack's share/offline links into that exact same cid. Accepts packId from the latest search_media_resources seasonGroups, candidateIndices, or explicit items. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
+    "Ensure/create dedicated 115 season folder(s) and transfer organized season pack(s) into each season's own cid. Supports packId, packIds (multiple seasons in one confirmed call), candidateIndices, or explicit items with automatic mixed-season partitioning and CID-hijack protection. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
     {
       packId: z
         .string()
@@ -816,6 +879,12 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         .max(64)
         .optional()
         .describe("Season pack ID (e.g. 'season-01') from the latest search_media_resources seasonGroups."),
+      packIds: z
+        .array(z.string().min(1).max(64))
+        .min(1)
+        .max(12)
+        .optional()
+        .describe("Multiple season packIds from the latest search (e.g. ['season-01', 'season-02', 'season-04']) to save each season into its own dedicated 115 folder in one confirmed call."),
       candidateIndices: z
         .array(z.number().int().min(1).max(50))
         .min(1)
@@ -864,6 +933,54 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         .max(500)
         .optional()
         .describe("Optional ending episode (inclusive) for selective catch-up transfer."),
+      seasonPlans: z
+        .array(
+          z.object({
+            seasonNumber: z
+              .number()
+              .int()
+              .min(0)
+              .max(30)
+              .describe("Target season number (1..30 for seasons, 0 for Specials/OVA/SP or multi-season bundle)."),
+            folderKind: z
+              .enum(["season", "specials", "bundle"])
+              .optional()
+              .describe("Directory kind: 'season' (S01+), 'specials' (OVA/SP/剧场版 under /剧名/Specials), or 'bundle' (multi-season root)."),
+            folderPath: z
+              .string()
+              .min(1)
+              .max(240)
+              .describe("Explicit destination 115 folder path relative to baseCid (e.g. '/ReZero/Season 01', '/ReZero/Specials')."),
+            candidateIndices: z
+              .array(z.number().int().min(1).max(50))
+              .min(1)
+              .max(20)
+              .optional(),
+            items: z
+              .array(
+                z.object({
+                  url: z.string().min(1),
+                  extractCode: z.string().max(16).optional(),
+                  label: z.string().max(200).optional()
+                })
+              )
+              .min(1)
+              .max(20)
+              .optional(),
+            existingTargetCid: z
+              .string()
+              .regex(/^\d+$/, "existingTargetCid must contain digits only")
+              .optional(),
+            episodeFrom: z.number().int().min(1).max(500).optional(),
+            episodeTo: z.number().int().min(1).max(500).optional()
+          })
+        )
+        .min(1)
+        .max(12)
+        .optional()
+        .describe(
+          "Preferred explicit Agent-decided routing plans per season or Specials directory. Each plan keeps its explicit folderPath without regex re-partitioning, while enforcing full risk/channel/CID-ownership checks."
+        ),
       confirmedManualReview: z
         .boolean()
         .optional()
@@ -875,111 +992,532 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
     },
     async (args) => {
       try {
-        let targetFolderPath = args.folderPath?.trim();
-        let targetCidOverride = args.existingTargetCid?.trim();
-        let effectiveEpisodeFrom = args.episodeFrom;
-        let effectiveEpisodeTo = args.episodeTo;
-        let matchedSeasonNumber = lastSearchResult?.intent.season ?? 1;
-        const resolvedItems: Array<{ candidateIndex?: number; label?: string; url: string; extractCode?: string }> = [];
+        interface ResolvedPackItem {
+          candidateIndex?: number;
+          label?: string;
+          url: string;
+          extractCode?: string;
+          fileNames?: string[];
+        }
+        interface SeasonExecutionJob {
+          seasonNumber: number;
+          folderKind: SeriesFolderKind;
+          folderPath: string;
+          targetCidOverride?: string;
+          episodeFrom?: number;
+          episodeTo?: number;
+          items: ResolvedPackItem[];
+        }
 
-        if (args.items && args.items.length > 0) {
-          for (const item of args.items) {
-            const trimmedUrl = item.url.trim();
-            const normUrl = normalizeUrlForDedup(trimmedUrl);
-            const cachedMatch = lastSearchResult?.candidates.find(
-              (c) => normalizeUrlForDedup(c.url) === normUrl
-            );
-            if (cachedMatch?.riskLevel === "high") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `链接 #${cachedMatch.index} 被标记为高风险，已阻止批量转存。`
-                  }
-                ]
-              };
-            }
-            const sourceType = detectSourceType(trimmedUrl);
-            if (sourceType === "baidu" || sourceType === "quark") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `检测到非 115 渠道链接（来源：${sourceType}），save_115_season_pack 仅支持 115 分享或磁力/电驴/直链离线资源。`
-                  }
-                ]
-              };
-            }
-            const risk = assessCandidateRisk(
-              {
-                provider: "manual",
-                title: item.label ?? cachedMatch?.title ?? "",
-                url: trimmedUrl,
-                extractCode: item.extractCode
-              },
-              sourceType
-            );
-            if (risk.riskLevel === "high") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `检测到高风险链接（${risk.riskReasons.join("；")}），已阻止批量转存。`
-                  }
-                ]
-              };
-            }
-            resolvedItems.push({
+        const isTrailingLeafSegment = (seg: string): boolean =>
+          SEASON_SEGMENT_RE.test(seg) || SPECIALS_SEGMENT_RE.test(seg);
+
+        const formatJobSeasonLabel = (seasonNumber: number, folderKind: SeriesFolderKind): string =>
+          folderKind === "specials"
+            ? "Specials (OVA/SP)"
+            : seasonNumber === 0
+              ? "多季合集"
+              : `第 ${seasonNumber} 季`;
+
+        const sanitizePlanFolderPath = (rawPath: string): string | null => {
+          const rawSegs = rawPath.split("/").map((s) => s.trim()).filter(Boolean);
+          const cleanSegs: string[] = [];
+          for (const seg of rawSegs) {
+            if (seg === "." || seg === "..") return null;
+            const cleaned = sanitizeFolderSegment(seg, "");
+            if (!cleaned) return null;
+            cleanSegs.push(cleaned);
+          }
+          if (cleanSegs.length === 0) return null;
+          return `/${cleanSegs.join("/")}`;
+        };
+
+        const cidMatchesJob = (
+          owner: RememberedSeriesFolder,
+          seasonNumber: number,
+          folderKind: SeriesFolderKind,
+          seriesLookup?: { externalId?: string; seriesTitle?: string; aliases?: string[] }
+        ): boolean => {
+          const ownerKind = inferFolderKind(
+            owner.seasonNumber,
+            owner.relativeFolderPath ?? owner.folderPath,
+            owner.folderKind
+          );
+          if (owner.seasonNumber !== seasonNumber || ownerKind !== folderKind) {
+            return false;
+          }
+          if (seriesLookup?.seriesTitle) {
+            return entryMatchesSeries(owner, {
+              externalId: seriesLookup.externalId,
+              seriesTitle: seriesLookup.seriesTitle,
+              aliases: seriesLookup.aliases
+            });
+          }
+          return true;
+        };
+
+        const explicitTargetFolderPath = args.folderPath?.trim();
+        const explicitFolderSeason = explicitTargetFolderPath
+          ? extractSeasonNumberFromFolderPath(explicitTargetFolderPath)
+          : undefined;
+        const explicitCidOverride = args.existingTargetCid?.trim();
+        const defaultSeriesFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
+        const seriesBaseFallback = `/${sanitizeFolderSegment(defaultSeriesFallback || "StarfireSeries", "StarfireSeries")}`;
+        const jobs: SeasonExecutionJob[] = [];
+
+        const buildItemRiskError = (item: {
+          url: string;
+          label?: string;
+          extractCode?: string;
+        }): { error: string } | { resolved: ResolvedPackItem } => {
+          const trimmedUrl = item.url.trim();
+          const normUrl = normalizeUrlForDedup(trimmedUrl);
+          const cachedMatch = lastSearchResult?.candidates.find(
+            (c) => normalizeUrlForDedup(c.url) === normUrl
+          );
+          if (cachedMatch?.riskLevel === "high") {
+            return { error: `链接 #${cachedMatch.index} 被标记为高风险，已阻止批量转存。` };
+          }
+          const sourceType = detectSourceType(trimmedUrl);
+          if (sourceType === "baidu" || sourceType === "quark") {
+            return {
+              error: `检测到非 115 渠道链接（来源：${sourceType}），save_115_season_pack 仅支持 115 分享或磁力/电驴/直链离线资源。`
+            };
+          }
+          const risk = assessCandidateRisk(
+            {
+              provider: "manual",
+              title: item.label ?? cachedMatch?.title ?? "",
+              url: trimmedUrl,
+              extractCode: item.extractCode
+            },
+            sourceType
+          );
+          if (risk.riskLevel === "high") {
+            return { error: `检测到高风险链接（${risk.riskReasons.join("；")}），已阻止批量转存。` };
+          }
+          return {
+            resolved: {
               candidateIndex: cachedMatch?.index,
               url: trimmedUrl,
               extractCode: item.extractCode,
-              label: item.label
+              label: item.label?.trim() || cachedMatch?.title,
+              fileNames: cachedMatch?.fileNames
+            } satisfies ResolvedPackItem
+          };
+        };
+
+        const partitionItemsIntoJobs = (
+          itemsToRoute: ResolvedPackItem[],
+          baseFolderArg?: string
+        ): SeasonExecutionJob[] => {
+          const detectedSeasons = itemsToRoute.map((item) => {
+            const info = parseSeriesInfo(item.label ?? "", item.fileNames);
+            if (info.isMultiSeason) return 0;
+            if (info.seasons.length === 1) return info.seasons[0]!;
+            return undefined;
+          });
+          const distinctExplicit = new Set(
+            detectedSeasons.filter((s): s is number => s !== undefined)
+          );
+          const singleDetected =
+            distinctExplicit.size === 1 ? Array.from(distinctExplicit)[0] : undefined;
+
+          const shouldPartition =
+            distinctExplicit.size > 1 ||
+            (singleDetected !== undefined &&
+              ((explicitFolderSeason !== undefined && singleDetected !== explicitFolderSeason) ||
+                (explicitFolderSeason === undefined && singleDetected >= 1)));
+
+          if (shouldPartition) {
+            const strippedBase = baseFolderArg
+              ? stripTrailingSeasonFolderSegment(baseFolderArg)
+              : "";
+            const basePath = strippedBase || seriesBaseFallback;
+            const buckets = new Map<number, ResolvedPackItem[]>();
+            const fallbackSeason =
+              explicitFolderSeason ??
+              (distinctExplicit.size === 1 ? singleDetected : undefined) ??
+              lastSearchResult?.intent.season ??
+              1;
+            for (let i = 0; i < itemsToRoute.length; i += 1) {
+              const s = detectedSeasons[i] ?? fallbackSeason;
+              const list = buckets.get(s) ?? [];
+              list.push(itemsToRoute[i]!);
+              buckets.set(s, list);
+            }
+            const sortedSeasons = Array.from(buckets.keys()).sort((a, b) => {
+              if (a === 0) return 1;
+              if (b === 0) return -1;
+              return a - b;
+            });
+            const singleJobResult = sortedSeasons.length === 1;
+            return sortedSeasons.map((seasonNum) => {
+              const folderPath =
+                seasonNum === 0
+                  ? basePath
+                  : `${basePath}/Season ${String(seasonNum).padStart(2, "0")}`;
+              const cidOwner = explicitCidOverride
+                ? seriesFolderStore.findByTargetCid(explicitCidOverride)
+                : undefined;
+              const folderKind = inferFolderKind(seasonNum, folderPath);
+              const cidConflictsWithSeason =
+                Boolean(cidOwner) && !cidMatchesJob(cidOwner!, seasonNum, folderKind);
+              const allowExplicitCid =
+                singleJobResult &&
+                explicitCidOverride &&
+                !cidConflictsWithSeason &&
+                (explicitFolderSeason === undefined || explicitFolderSeason === seasonNum);
+              return {
+                seasonNumber: seasonNum,
+                folderKind,
+                folderPath,
+                targetCidOverride: allowExplicitCid ? explicitCidOverride : undefined,
+                episodeFrom: args.episodeFrom,
+                episodeTo: args.episodeTo,
+                items: buckets.get(seasonNum)!
+              };
             });
           }
-          if (!targetFolderPath) {
-            const rawFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
-            targetFolderPath = `/${sanitizeFolderSegment(rawFallback || "StarfireSeries", "StarfireSeries")}`;
-          }
-        } else if (args.packId) {
-          const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === args.packId);
-          if (!pack || !lastSearchResult) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: `未在最近检索结果中找到打包方案 \`${args.packId}\`（可能已重启或未检索）。请重新调用 search_media_resources 或直接传入 items。`
-                }
-              ]
-            };
-          }
-          targetFolderPath = targetFolderPath || pack.recommendedFolderPath;
-          targetCidOverride = targetCidOverride || pack.existingTargetCid;
-          effectiveEpisodeFrom = effectiveEpisodeFrom ?? pack.episodeFrom;
-          effectiveEpisodeTo = effectiveEpisodeTo ?? pack.episodeTo;
-          matchedSeasonNumber = pack.seasonNumber;
-          for (const idx of pack.candidateIndices) {
-            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
-            if (!cand) continue;
-            if (cand.riskLevel === "high") {
+
+          const resolvedSeason =
+            explicitFolderSeason ?? singleDetected ?? lastSearchResult?.intent.season ?? 1;
+          const resolvedFolderPath = baseFolderArg || seriesBaseFallback;
+          const resolvedKind = inferFolderKind(resolvedSeason, resolvedFolderPath);
+          const cidOwnerSingle = explicitCidOverride
+            ? seriesFolderStore.findByTargetCid(explicitCidOverride)
+            : undefined;
+          const safeSingleCidOverride =
+            explicitCidOverride &&
+            (!cidOwnerSingle || cidMatchesJob(cidOwnerSingle, resolvedSeason, resolvedKind))
+              ? explicitCidOverride
+              : undefined;
+          return [
+            {
+              seasonNumber: resolvedSeason,
+              folderKind: resolvedKind,
+              folderPath: resolvedFolderPath,
+              targetCidOverride: safeSingleCidOverride,
+              episodeFrom: args.episodeFrom,
+              episodeTo: args.episodeTo,
+              items: itemsToRoute
+            }
+          ];
+        };
+
+        const requestedPackIds = Array.from(
+          new Set([
+            ...(args.packIds ?? []),
+            ...(args.packId ? [args.packId] : [])
+          ].map((id) => id.trim()).filter(Boolean))
+        );
+
+        if (args.seasonPlans && args.seasonPlans.length > 0) {
+          const metaForPlan = lastSearchResult?.metadata;
+          const activeCfgForPlan = getActiveConfig();
+          const rootLabelClean =
+            activeCfgForPlan.pan115DefaultCid !== "0" && activeCfgForPlan.pan115DefaultFolderLabel
+              ? `/${activeCfgForPlan.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`
+              : "";
+          for (const plan of args.seasonPlans) {
+            if (plan.seasonNumber >= 1 && plan.folderKind === "specials") {
               return {
                 isError: true,
                 content: [
                   {
                     type: "text",
-                    text: `打包方案 \`${args.packId}\` 中的候选 #${idx} 被标记为高风险，已阻止自动批量转存。`
+                    text: `seasonPlans 配置冲突：seasonNumber=${plan.seasonNumber} 不能与 folderKind="specials" 同时使用。Specials/OVA/SP 请使用 seasonNumber: 0 且 folderKind: "specials"。`
                   }
                 ]
               };
             }
-            resolvedItems.push({
-              candidateIndex: cand.index,
-              label: cand.title,
-              url: cand.url,
-              extractCode: cand.extractCode
+            if (plan.seasonNumber === 0 && plan.folderKind === "season") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans 配置冲突：seasonNumber=0 不能与 folderKind="season" 同时使用。常规分季请使用 seasonNumber >= 1，Specials 请使用 folderKind="specials"，多季合集请使用 folderKind="bundle"。`
+                  }
+                ]
+              };
+            }
+            if (plan.seasonNumber >= 1 && plan.folderKind === "bundle") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans 配置冲突：seasonNumber=${plan.seasonNumber} 不能与 folderKind="bundle" 同时使用。多季合集请使用 seasonNumber: 0 且 folderKind: "bundle"。`
+                  }
+                ]
+              };
+            }
+            const cleanFolderPath = sanitizePlanFolderPath(plan.folderPath);
+            if (!cleanFolderPath) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans 中的 folderPath ${formatInlineCode(plan.folderPath, 120)} 清洗后为空或非法，请提供合法目录路径（如 '/剧名/Season 01' 或 '/剧名/Specials'）。`
+                  }
+                ]
+              };
+            }
+            const planKind = inferFolderKind(plan.seasonNumber, cleanFolderPath, plan.folderKind);
+            const planItems: ResolvedPackItem[] = [];
+            const seenPlanUrls = new Set<string>();
+            const pushPlanItem = (item: ResolvedPackItem): void => {
+              const key = normalizeUrlForDedup(item.url);
+              if (seenPlanUrls.has(key)) return;
+              seenPlanUrls.add(key);
+              planItems.push(item);
+            };
+
+            if (plan.candidateIndices && plan.candidateIndices.length > 0) {
+              if (!lastSearchResult || lastSearchResult.candidates.length === 0) {
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: "当前会话没有可用的最近检索缓存，请重新调用 search_media_resources 或在 seasonPlans.items 中直接传入链接。"
+                    }
+                  ]
+                };
+              }
+              for (const idx of plan.candidateIndices) {
+                const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+                if (!cand) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `未在最近检索结果中找到候选编号 #${idx}。` }]
+                  };
+                }
+                if (cand.riskLevel === "high") {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `候选 #${idx} 风险等级为高，已拒绝批量转存。` }]
+                  };
+                }
+                if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: `候选 #${idx} 来源为 ${cand.sourceType}，不支持转存到 115 目录。`
+                      }
+                    ]
+                  };
+                }
+                pushPlanItem({
+                  candidateIndex: cand.index,
+                  label: cand.title,
+                  url: cand.url,
+                  extractCode: cand.extractCode,
+                  fileNames: cand.fileNames
+                });
+              }
+            }
+
+            if (plan.items && plan.items.length > 0) {
+              for (const item of plan.items) {
+                const check = buildItemRiskError(item);
+                if ("error" in check) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: check.error }]
+                  };
+                }
+                pushPlanItem(check.resolved);
+              }
+            }
+
+            if (planItems.length === 0) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans 目标目录 ${formatInlineCode(cleanFolderPath, 160)} 未提供任何 candidateIndices 或 items。`
+                  }
+                ]
+              };
+            }
+            if (planItems.length > 20) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans 目标目录 ${formatInlineCode(cleanFolderPath, 160)} 去重后包含 ${planItems.length} 条链接，超过单次上限 20 条，请拆分为多次调用。`
+                  }
+                ]
+              };
+            }
+
+            if (plan.existingTargetCid) {
+              const cidOwner = seriesFolderStore.findByTargetCid(plan.existingTargetCid);
+              const relPlanPath =
+                rootLabelClean && rootLabelClean !== "/" && cleanFolderPath.startsWith(`${rootLabelClean}/`)
+                  ? cleanFolderPath.slice(rootLabelClean.length)
+                  : cleanFolderPath;
+              const relSegsPlan = relPlanPath.split("/").map((s) => s.trim()).filter(Boolean);
+              const planSeriesSegment =
+                relSegsPlan.length >= 2 && isTrailingLeafSegment(relSegsPlan[relSegsPlan.length - 1]!)
+                  ? relSegsPlan[relSegsPlan.length - 2]!
+                  : (relSegsPlan[relSegsPlan.length - 1] ?? "");
+              const planSeriesTitle =
+                metaForPlan?.title ?? lastSearchResult?.intent.cleanedTitle ?? planSeriesSegment;
+              const planSeriesAliases = [
+                ...(metaForPlan?.originalTitle ? [metaForPlan.originalTitle] : []),
+                ...(metaForPlan?.aliases ?? []),
+                ...(lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : [])
+              ];
+              if (
+                cidOwner &&
+                !cidMatchesJob(cidOwner, plan.seasonNumber, planKind, {
+                  externalId: metaForPlan?.externalId,
+                  seriesTitle: planSeriesTitle,
+                  aliases: planSeriesAliases
+                })
+              ) {
+                const ownerLabel = formatJobSeasonLabel(
+                  cidOwner.seasonNumber,
+                  inferFolderKind(
+                    cidOwner.seasonNumber,
+                    cidOwner.relativeFolderPath ?? cidOwner.folderPath,
+                    cidOwner.folderKind
+                  )
+                );
+                const targetLabel = formatJobSeasonLabel(plan.seasonNumber, planKind);
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `指定的 existingTargetCid (${formatInlineCode(plan.existingTargetCid, 32)}) 已绑定到 ${cidOwner.seriesTitle} / ${ownerLabel} 目录 ${formatInlineCode(cidOwner.folderPath, 160)}，与目标 ${planSeriesTitle} / ${targetLabel} 不匹配，已阻止跨剧/跨季误存。`
+                    }
+                  ]
+                };
+              }
+            }
+
+            jobs.push({
+              seasonNumber: plan.seasonNumber,
+              folderKind: planKind,
+              folderPath: cleanFolderPath,
+              targetCidOverride: plan.existingTargetCid?.trim(),
+              episodeFrom: plan.episodeFrom ?? args.episodeFrom,
+              episodeTo: plan.episodeTo ?? args.episodeTo,
+              items: planItems
+            });
+          }
+        } else if (args.items && args.items.length > 0) {
+          const resolvedItems: ResolvedPackItem[] = [];
+          for (const item of args.items) {
+            const check = buildItemRiskError(item);
+            if ("error" in check) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: check.error }]
+              };
+            }
+            resolvedItems.push(check.resolved);
+          }
+          jobs.push(...partitionItemsIntoJobs(resolvedItems, explicitTargetFolderPath));
+        } else if (requestedPackIds.length > 0) {
+          const isSinglePack = requestedPackIds.length === 1;
+          for (const pid of requestedPackIds) {
+            const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === pid);
+            if (!pack || !lastSearchResult) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `未在最近检索结果中找到打包方案 \`${pid}\`（可能已重启或未检索）。请重新调用 search_media_resources 或直接传入 items。`
+                  }
+                ]
+              };
+            }
+            const packItems: ResolvedPackItem[] = [];
+            for (const idx of pack.candidateIndices) {
+              const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+              if (!cand) continue;
+              if (cand.riskLevel === "high") {
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `打包方案 \`${pid}\` 中的候选 #${idx} 被标记为高风险，已阻止自动批量转存。`
+                    }
+                  ]
+                };
+              }
+              packItems.push({
+                candidateIndex: cand.index,
+                label: cand.title,
+                url: cand.url,
+                extractCode: cand.extractCode,
+                fileNames: cand.fileNames
+              });
+            }
+            if (packItems.length === 0) continue;
+
+            const overridesDifferentSeason =
+              isSinglePack &&
+              explicitFolderSeason !== undefined &&
+              explicitFolderSeason !== pack.seasonNumber;
+            const jobSeason = overridesDifferentSeason ? explicitFolderSeason! : pack.seasonNumber;
+            const jobFolderPath =
+              isSinglePack && explicitTargetFolderPath
+                ? explicitTargetFolderPath
+                : pack.recommendedFolderPath;
+            const jobKind = inferFolderKind(jobSeason, jobFolderPath);
+            let jobCidOverride: string | undefined;
+            if (isSinglePack) {
+              if (explicitCidOverride) {
+                const cidOwner = seriesFolderStore.findByTargetCid(explicitCidOverride);
+                if (cidOwner && !cidMatchesJob(cidOwner, jobSeason, jobKind)) {
+                  const ownerLabel = formatJobSeasonLabel(
+                    cidOwner.seasonNumber,
+                    inferFolderKind(
+                      cidOwner.seasonNumber,
+                      cidOwner.relativeFolderPath ?? cidOwner.folderPath,
+                      cidOwner.folderKind
+                    )
+                  );
+                  const targetLabel = formatJobSeasonLabel(jobSeason, jobKind);
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: `指定的 existingTargetCid (${formatInlineCode(explicitCidOverride, 32)}) 已绑定到 ${ownerLabel} 目录 ${formatInlineCode(cidOwner.folderPath, 160)}，与目标 ${targetLabel} 不匹配，已阻止跨季误存。`
+                      }
+                    ]
+                  };
+                }
+                jobCidOverride = explicitCidOverride;
+              } else {
+                jobCidOverride = overridesDifferentSeason ? undefined : pack.existingTargetCid;
+              }
+            } else {
+              jobCidOverride = pack.existingTargetCid;
+            }
+
+            jobs.push({
+              seasonNumber: jobSeason,
+              folderKind: jobKind,
+              folderPath: jobFolderPath,
+              targetCidOverride: jobCidOverride,
+              episodeFrom: args.episodeFrom ?? pack.episodeFrom,
+              episodeTo: args.episodeTo ?? pack.episodeTo,
+              items: packItems
             });
           }
         } else if (args.candidateIndices && args.candidateIndices.length > 0) {
@@ -994,6 +1532,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
               ]
             };
           }
+          const resolvedItems: ResolvedPackItem[] = [];
           for (const idx of args.candidateIndices) {
             const cand = lastSearchResult.candidates.find((c) => c.index === idx);
             if (!cand) {
@@ -1005,9 +1544,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             if (cand.riskLevel === "high") {
               return {
                 isError: true,
-                content: [
-                  { type: "text", text: `候选 #${idx} 风险等级为高，已拒绝批量转存。` }
-                ]
+                content: [{ type: "text", text: `候选 #${idx} 风险等级为高，已拒绝批量转存。` }]
               };
             }
             if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
@@ -1025,22 +1562,20 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
               candidateIndex: cand.index,
               label: cand.title,
               url: cand.url,
-              extractCode: cand.extractCode
+              extractCode: cand.extractCode,
+              fileNames: cand.fileNames
             });
           }
-          if (!targetFolderPath) {
-            const rawTitle = lastSearchResult.metadata?.title ?? lastSearchResult.intent.cleanedTitle;
-            targetFolderPath = `/${sanitizeFolderSegment(rawTitle || "StarfireSeries", "StarfireSeries")}`;
-          }
+          jobs.push(...partitionItemsIntoJobs(resolvedItems, explicitTargetFolderPath));
         }
 
-        if (resolvedItems.length === 0 || !targetFolderPath) {
+        if (jobs.length === 0) {
           return {
             isError: true,
             content: [
               {
                 type: "text",
-                text: "请提供 packId（例如 'season-01'）、candidateIndices 或显式 items。"
+                text: "请提供 packId（例如 'season-01'）、packIds（例如 ['season-01','season-02']）、candidateIndices 或显式 items。"
               }
             ]
           };
@@ -1048,8 +1583,39 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
         const activeCfg = getActiveConfig();
         const meta = lastSearchResult?.metadata;
+        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
+        const cleanRoot =
+          effectiveBaseCid === activeCfg.pan115DefaultCid &&
+          activeCfg.pan115DefaultCid !== "0" &&
+          activeCfg.pan115DefaultFolderLabel
+            ? `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`
+            : "";
+
+        // Strip cleanRoot BEFORE extracting seriesTitleForMemory so restarted calls with '/追剧/ReZero/Season 04'
+        // never record '追剧' as the series title! (H2)
+        const stripRootPrefix = (rawPath: string): string => {
+          if (cleanRoot && cleanRoot !== "/") {
+            const cleanTarget = `/${rawPath.trim().replace(/^\/+|\/+$/g, "")}`;
+            if (cleanTarget.startsWith(`${cleanRoot}/`)) {
+              return cleanTarget.slice(cleanRoot.length);
+            }
+          }
+          return rawPath;
+        };
+        const normalizedJobs = jobs.map((job) => ({
+          ...job,
+          relativeFolderPath: stripRootPrefix(job.folderPath)
+        }));
+        const firstRelSegments = normalizedJobs[0]!.relativeFolderPath
+          .split("/")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const firstSeriesSegment =
+          firstRelSegments.length >= 2 && isTrailingLeafSegment(firstRelSegments[firstRelSegments.length - 1]!)
+            ? firstRelSegments[firstRelSegments.length - 2]!
+            : (firstRelSegments[firstRelSegments.length - 1] ?? "");
         const seriesTitleForMemory =
-          meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? targetFolderPath.split("/").filter(Boolean)[0] ?? "";
+          meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? firstSeriesSegment;
         const seriesAliases = Array.from(
           new Set(
             [
@@ -1060,108 +1626,220 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           )
         );
 
-        // Also check SeriesFolderStore if caller didn't supply targetCidOverride
-        const matchedRemembered = seriesTitleForMemory
-          ? seriesFolderStore.find({
-              externalId: meta?.externalId,
-              seriesTitle: seriesTitleForMemory,
-              aliases: seriesAliases,
-              seasonNumber: matchedSeasonNumber
-            })
-          : undefined;
-        if (!targetCidOverride && matchedRemembered) {
-          targetCidOverride = matchedRemembered.targetCid;
-        }
+        // Resolve each job's remembered folder strictly by THAT job's seasonNumber + folderKind (never hijack!)
+        const jobLookups = normalizedJobs.map((job) => {
+          const matchedRemembered = seriesTitleForMemory
+            ? seriesFolderStore.find({
+                externalId: meta?.externalId,
+                seriesTitle: seriesTitleForMemory,
+                aliases: seriesAliases,
+                seasonNumber: job.seasonNumber,
+                folderKind: job.folderKind
+              })
+            : undefined;
+          let effectiveCidOverride = job.targetCidOverride;
+          if (!effectiveCidOverride && matchedRemembered) {
+            const rememberedSeason = extractSeasonNumberFromFolderPath(
+              matchedRemembered.relativeFolderPath || matchedRemembered.folderPath
+            );
+            const seasonMatches =
+              job.seasonNumber === 0 ||
+              rememberedSeason === undefined ||
+              rememberedSeason === job.seasonNumber;
+            if (seasonMatches) {
+              effectiveCidOverride = matchedRemembered.targetCid;
+            }
+          }
+          return { job, matchedRemembered, effectiveCidOverride };
+        });
 
-        // Only require one-time root folder selection when we have neither explicit cid nor remembered folder
-        const setupPrompt = await maybeRequire115DefaultFolderSetup(
-          Boolean(args.baseCid?.trim() || targetCidOverride),
-          args.remoteAccess
-        );
+        // Require one-time root folder selection once if ANY job lacks both baseCid and effectiveCidOverride
+        const allJobsHaveCid = jobLookups.every((j) => Boolean(args.baseCid?.trim() || j.effectiveCidOverride));
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(allJobsHaveCid, args.remoteAccess);
         if (setupPrompt) return setupPrompt;
 
-        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
-        // Strip leading configured root label when saving relative to effectiveBaseCid to prevent double-nesting
-        let relativeFolderPath = targetFolderPath;
-        if (
-          effectiveBaseCid === activeCfg.pan115DefaultCid &&
-          activeCfg.pan115DefaultCid !== "0" &&
-          activeCfg.pan115DefaultFolderLabel
-        ) {
-          const cleanRoot = `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`;
-          const cleanTarget = `/${targetFolderPath.trim().replace(/^\/+|\/+$/g, "")}`;
-          if (cleanRoot !== "/" && cleanTarget.startsWith(`${cleanRoot}/`)) {
-            relativeFolderPath = cleanTarget.slice(cleanRoot.length);
+        const executedResults: Array<{
+          seasonNumber: number;
+          folderKind: SeriesFolderKind;
+          seasonLabel: string;
+          result: ReturnType<typeof redactUnknown<Awaited<ReturnType<typeof pan115Adapter.saveSeasonPack>>>>;
+        }> = [];
+
+        for (let jobIdx = 0; jobIdx < jobLookups.length; jobIdx += 1) {
+          const { job, matchedRemembered, effectiveCidOverride } = jobLookups[jobIdx]!;
+          const relSegs = job.relativeFolderPath
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          // Align seriesAliases strictly to the series folder segment index (never parent category folders like '影视' or leaf 'Specials'!) (H1)
+          const seriesSegIdx =
+            relSegs.length >= 2 && isTrailingLeafSegment(relSegs[relSegs.length - 1]!)
+              ? relSegs.length - 2
+              : relSegs.length - 1;
+          const alignedSegmentAliases = relSegs.map((_s, idx) =>
+            idx === seriesSegIdx ? seriesAliases : []
+          );
+
+          const result = await pan115Adapter.saveSeasonPack({
+            folderPath: job.relativeFolderPath,
+            baseCid: effectiveBaseCid,
+            targetCidOverride: effectiveCidOverride,
+            segmentAliases: alignedSegmentAliases,
+            episodeFrom: job.episodeFrom,
+            episodeTo: job.episodeTo,
+            items: job.items.map((it) => ({
+              candidateIndex: it.candidateIndex,
+              label: it.label,
+              url: it.url,
+              extractCode: it.extractCode
+            })),
+            confirmedManualReview: args.confirmedManualReview
+          });
+          const safeResult = redactUnknown(result);
+
+          // Persist staleCidForgotten and any succeeded items BEFORE returning on mid-batch auth failure! (H3)
+          if (safeResult.staleCidForgotten) {
+            seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
           }
-        }
-
-        const result = await pan115Adapter.saveSeasonPack({
-          folderPath: relativeFolderPath,
-          baseCid: effectiveBaseCid,
-          targetCidOverride,
-          segmentAliases: [seriesAliases, []],
-          episodeFrom: effectiveEpisodeFrom,
-          episodeTo: effectiveEpisodeTo,
-          items: resolvedItems,
-          confirmedManualReview: args.confirmedManualReview
-        });
-        const safeResult = redactUnknown(result);
-        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
-          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
-          return build115AuthResponse(safeResult, qrResult);
-        }
-
-        if (safeResult.staleCidForgotten) {
-          seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
-        }
-        if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
-          const savedEpisodes = new Set<number>();
-          for (const item of safeResult.itemResults) {
-            if (!item.ok) continue;
-            const textSources = [item.label ?? "", ...(item.itemNames ?? [])];
-            for (const txt of textSources) {
-              if (!txt) continue;
-              const parsedEps = parseSeriesInfo(txt).episodes;
-              for (const ep of parsedEps) {
-                if (
-                  (effectiveEpisodeFrom === undefined && effectiveEpisodeTo === undefined) ||
-                  isEpisodeInTargetRange(ep, effectiveEpisodeFrom, effectiveEpisodeTo)
-                ) {
-                  savedEpisodes.add(ep);
+          if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+            const savedEpisodes = new Set<number>();
+            for (const item of safeResult.itemResults) {
+              if (!item.ok) continue;
+              const textSources = [item.label ?? "", ...(item.itemNames ?? [])];
+              for (const txt of textSources) {
+                if (!txt) continue;
+                const parsedEps = parseSeriesInfo(txt).episodes;
+                for (const ep of parsedEps) {
+                  if (
+                    (job.episodeFrom === undefined && job.episodeTo === undefined) ||
+                    isEpisodeInTargetRange(ep, job.episodeFrom, job.episodeTo)
+                  ) {
+                    savedEpisodes.add(ep);
+                  }
                 }
               }
             }
+            const persistedRelPath =
+              safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
+                ? matchedRemembered.relativeFolderPath
+                : safeResult.folderPath;
+            const persistedDisplayPath =
+              safeResult.reusedExistingCid && matchedRemembered?.folderPath
+                ? matchedRemembered.folderPath
+                : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+            seriesFolderStore.remember({
+              externalId: meta?.externalId,
+              seriesTitle: seriesTitleForMemory,
+              aliases: seriesAliases,
+              seasonNumber: job.seasonNumber,
+              folderKind: job.folderKind,
+              baseCid: effectiveBaseCid,
+              targetCid: safeResult.targetCid,
+              folderPath: persistedDisplayPath,
+              relativeFolderPath: persistedRelPath,
+              transferredEpisodes: Array.from(savedEpisodes)
+            });
           }
-          const persistedRelPath =
-            safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
-              ? matchedRemembered.relativeFolderPath
-              : safeResult.folderPath;
-          const persistedDisplayPath =
-            safeResult.reusedExistingCid && matchedRemembered?.folderPath
-              ? matchedRemembered.folderPath
-              : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
-          seriesFolderStore.remember({
-            externalId: meta?.externalId,
-            seriesTitle: seriesTitleForMemory,
-            aliases: seriesAliases,
-            seasonNumber: matchedSeasonNumber,
-            baseCid: effectiveBaseCid,
-            targetCid: safeResult.targetCid,
-            folderPath: persistedDisplayPath,
-            relativeFolderPath: persistedRelPath,
-            transferredEpisodes: Array.from(savedEpisodes)
+
+          if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+            const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+            const completedSeasons = executedResults.map((er) => ({
+              seasonNumber: er.seasonNumber,
+              folderKind: er.folderKind,
+              seasonLabel: er.seasonLabel,
+              folderPath: buildDisplayFolderPath(er.result.folderPath, activeCfg.pan115DefaultFolderLabel),
+              succeededCount: er.result.succeededCount
+            }));
+            const pendingSeasons = jobLookups.slice(jobIdx).map((j) => ({
+              seasonNumber: j.job.seasonNumber,
+              folderKind: j.job.folderKind,
+              seasonLabel: formatJobSeasonLabel(j.job.seasonNumber, j.job.folderKind),
+              folderPath: buildDisplayFolderPath(j.job.relativeFolderPath, activeCfg.pan115DefaultFolderLabel)
+            }));
+            const authResp = build115AuthResponse(
+              {
+                ...safeResult,
+                completedSeasons,
+                pendingSeasons
+              },
+              qrResult
+            );
+            if (completedSeasons.length > 0 && authResp.content[0]) {
+              const summaryNote = `\n\n> **已完成季别**：${completedSeasons.map((c) => `${c.seasonLabel} (${formatInlineCode(c.folderPath, 160)}, ${c.succeededCount} 项)`).join("、")}。扫码后只需补存剩余季别：${pendingSeasons.map((p) => p.seasonLabel).join("、")}。\n`;
+              authResp.content[0].text = redactString(`${authResp.content[0].text}${summaryNote}`);
+            }
+            return authResp;
+          }
+
+          executedResults.push({
+            seasonNumber: job.seasonNumber,
+            folderKind: job.folderKind,
+            seasonLabel: formatJobSeasonLabel(job.seasonNumber, job.folderKind),
+            result: safeResult
           });
         }
 
+        if (executedResults.length === 1) {
+          const single = executedResults[0]!.result;
+          return {
+            isError: !single.ok,
+            content: [
+              {
+                type: "text",
+                text: redactString(JSON.stringify(single, null, 2))
+              }
+            ],
+            structuredContent: single as unknown as Record<string, unknown>
+          };
+        }
+
+        const countSkipped = (r: { itemResults: Array<{ skippedCount?: number; skippedNoMatch?: boolean }> }) =>
+          r.itemResults.reduce((acc, it) => acc + (it.skippedCount ?? (it.skippedNoMatch ? 1 : 0)), 0);
+        const totalSucceeded = executedResults.reduce((s, r) => s + r.result.succeededCount, 0);
+        const totalFailed = executedResults.reduce((s, r) => s + r.result.failedCount, 0);
+        const totalSkipped = executedResults.reduce((s, r) => s + countSkipped(r.result), 0);
+        const allOk = executedResults.every((r) => r.result.ok);
+        const multiPayload = {
+          ok: allOk,
+          multiSeason: true,
+          succeededCount: totalSucceeded,
+          failedCount: totalFailed,
+          skippedCount: totalSkipped,
+          seasonResults: executedResults.map((r) => ({
+            seasonNumber: r.seasonNumber,
+            folderKind: r.folderKind,
+            seasonLabel: r.seasonLabel,
+            ok: r.result.ok,
+            targetCid: r.result.targetCid,
+            folderPath: buildDisplayFolderPath(r.result.folderPath, activeCfg.pan115DefaultFolderLabel),
+            relativeFolderPath: r.result.folderPath,
+            reusedExistingCid: r.result.reusedExistingCid,
+            succeededCount: r.result.succeededCount,
+            failedCount: r.result.failedCount,
+            skippedCount: countSkipped(r.result),
+            message: r.result.message
+          }))
+        };
+        const mdLines = [
+          `### 📺 多季分目录转存结果（成功 ${totalSucceeded} · 失败 ${totalFailed}${totalSkipped > 0 ? ` · 跳过 ${totalSkipped}` : ""}）`,
+          "",
+          "| 季别 | 目标 115 目录 | `cid` | 成功 / 失败 | 状态 |",
+          "| :--- | :--- | :---: | :---: | :--- |",
+          ...multiPayload.seasonResults.map((sr) => {
+            const safePath = sr.folderPath.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            const safeLabel = sr.seasonLabel.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            const safeCid = (sr.targetCid || "-").replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            return `| ${safeLabel} | \`${safePath}\`${sr.reusedExistingCid ? " (续传)" : ""} | \`${safeCid}\` | ${sr.succeededCount} / ${sr.failedCount} | ${sr.ok ? "✅ 成功" : "⚠️ 异常"} |`;
+          }),
+          "",
+          "```json",
+          JSON.stringify(multiPayload, null, 2),
+          "```"
+        ];
         return {
-          isError: !safeResult.ok,
-          content: [
-            {
-              type: "text",
-              text: redactString(JSON.stringify(safeResult, null, 2))
-            }
-          ],
-          structuredContent: safeResult as unknown as Record<string, unknown>
+          isError: !allOk,
+          content: [{ type: "text", text: redactString(mdLines.join("\n")) }],
+          structuredContent: multiPayload as unknown as Record<string, unknown>
         };
       } catch (err) {
         return {

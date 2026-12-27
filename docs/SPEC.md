@@ -69,6 +69,14 @@ Provide a toggleable, zero-global-pollution **Antigravity Plugin Bundle** (`medi
   5. **Standalone Agent-Callable CLI (`scripts/pansou-cli.mjs`)**: Exposes `search`, `status`, `update`, and `doctor` subcommands with clean `--json` stdout separation (diagnostics strictly on stderr).
 - **Rationale**: Eliminates the Docker prerequisite for real media search while staying completely decoupled from upstream PanSou internals, keeping the plugin package lightweight, and preserving Starfire's SSRF/secret/process-hygiene guarantees.
 
+### ADR-10: Agent-Driven Semantic Parsing, Multi-Season Concurrent Recall & Explicit `seasonPlans` Execution
+- **Decision**:
+  1. **Main-Agent Semantic Parsing (Zero Extra LLM Cost)**: The Main Agent extracts structured intent (`canonicalTitle`, `aliases`, `mediaType`, `year`, `season`, `seasonFrom`, `seasonTo`, `episodeFrom`, `episodeTo`, `preferredResolution`) and 2–5 multi-season/multi-alias `searchKeywords` before invoking `search_media_resources`, inspects returned candidate `title` + top-level `fileNames` + `inferredSeasons` + `seasonConfidence` + `rememberedFolders` after search, and submits explicit `seasonPlans` to `save_115_season_pack`.
+  2. **Multi-Season Concurrent Keyword Recall**: `search_media_resources` accepts `searchKeywords?: string[]` (deduped, capped at 5) and queries providers concurrently per keyword with bounded concurrency (`4`) and per-keyword error isolation (`${provider.name}(${kw})`), merging and deduplicating all results. When multi-keyword or multi-season recall is active, 115 `/share/snap` enrichment raises its cap from `8` to `12`.
+  3. **Explicit `seasonPlans` & `/<剧名>/Specials` Separation**: `save_115_season_pack` supports a first-class `seasonPlans` array (`seasonNumber: 0..30`, `folderKind: "season" | "specials" | "bundle"`, `folderPath`, `candidateIndices`, `items`, `existingTargetCid`, `episodeFrom`, `episodeTo`). `SeriesFolderStore` discriminates `folderKind` so `/<剧名>/Specials` (`seasonNumber: 0, folderKind: "specials"`) and multi-season root bundles (`seasonNumber: 0, folderKind: "bundle"`) never collide in memory or CID-conflict checks.
+  4. **Strict Security & Backwards Compatibility**: Every item in `seasonPlans` undergoes the same risk (`high` blocked), channel (no Baidu/Quark), path sanitization, `segmentAliases` alignment, and `existingTargetCid` ownership validation (`seasonNumber` + `folderKind`). Legacy `packId`/`packIds`/`candidateIndices`/`items` callers continue working unchanged.
+- **Rationale**: Fixes semantic edge cases (e.g., subtitle-only season titles, OVA/SP/剧场版 classification, multi-season anime naming) where brittle regexes alone fail, without adding extra LLM API keys or subagent latency.
+
 ## 3. MCP Tools & Resources Exposed
 
 | Name | Type | Safety Level | Purpose |
@@ -78,7 +86,7 @@ Provide a toggleable, zero-global-pollution **Antigravity Plugin Bundle** (`medi
 | `start_115_qr_login` | Tool (Auth Setup) | Localhost QR UI | Start ephemeral `127.0.0.1` QR login webpage (Cookie or Open API PKCE) & save credential directly to Keychain |
 | `check_115_qr_login` | Tool (Read) | Read-only | Check active 115 QR login session status & masked Keychain readiness (never returns secrets) |
 | `save_115_share_link` | Tool (Write) | `force_ask` | Inspect (`/share/snap`) and save a `115.com/s/...` / `115cdn.com/s/...` share link to user's 115 drive (`/share/receive`); auto-returns QR URL (`openBrowser: false`) on auth failure |
-| `save_115_season_pack` | Tool (Write) | `force_ask` | Ensure/create a single 115 season folder (`/files` + `/files/add`) and batch-transfer a season pack's share/offline links into that exact same `cid`; auto-returns QR URL (`openBrowser: false`) on auth failure |
+| `save_115_season_pack` | Tool (Write) | `force_ask` | Ensure/create dedicated 115 season folder(s) (`/files` + `/files/add`) and transfer single or multi-season packs (`packId`, `packIds`, `candidateIndices`, or `items`) with automatic per-season routing and CID-hijack protection; auto-returns QR URL (`openBrowser: false`) on auth failure |
 | `add_115_offline_task` | Tool (Write) | `force_ask` | Submit magnet / supported URI to 115 offline download (Open API with auto-refresh or Web Cookie fallback); auto-returns QR URL (`openBrowser: false`) on auth failure |
 | `list_115_offline_tasks` | Tool (Read) | Read-only | List recent 115 offline download tasks and progress; auto-returns QR URL (`openBrowser: false`) on auth failure |
 | `list_115_folders` | Tool (Read) | Read-only | List real subfolders in the user's 115 drive (default root `cid=0`) and report current default root folder; auto-returns QR URL on auth failure |

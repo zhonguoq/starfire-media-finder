@@ -4,7 +4,19 @@ export const RESULTS_CARD_RESOURCE_URI = "ui://media-finder/results-card.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 
 function escapeMarkdownCell(text: string): string {
-  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+  return text.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ").trim();
+}
+
+export function formatInlineCode(text: string, maxLen?: number): string {
+  let clean = Array.from(text, (ch) => (ch.charCodeAt(0) < 32 ? " " : ch))
+    .join("")
+    .replace(/`/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (maxLen && clean.length > maxLen) {
+    clean = clean.slice(0, maxLen).trim();
+  }
+  return `\`${clean}\``;
 }
 
 export function formatCliMarkdownResults(result: SearchAggregationResult): string {
@@ -25,6 +37,27 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
     }
   } else {
     lines.push(`### 🔎 检索结果：${result.intent.cleanedTitle}`);
+  }
+
+  if (result.searchedKeywords && result.searchedKeywords.length > 1) {
+    lines.push(
+      `- **并发检索词 (${result.searchedKeywords.length})**: ${result.searchedKeywords.map((k) => formatInlineCode(k, 80)).join(" · ")}`
+    );
+  }
+
+  if (result.rememberedFolders && result.rememberedFolders.length > 0) {
+    const folderSummary = result.rememberedFolders
+      .map((f) => {
+        const label =
+          f.folderKind === "specials"
+            ? "Specials"
+            : f.seasonNumber === 0
+              ? "多季合集"
+              : `S${String(f.seasonNumber).padStart(2, "0")}`;
+        return `${label}: ${formatInlineCode(f.folderPath, 160)} (cid:${formatInlineCode(f.targetCid, 32)})`;
+      })
+      .join(" · ");
+    lines.push(`- **115 已有记忆目录**: ${folderSummary}`);
   }
 
   if (result.metadataWarnings && result.metadataWarnings.length > 0) {
@@ -109,7 +142,20 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
   lines.push("\n**候选引用索引（可直接按编号或链接转存）**：");
   for (const c of result.candidates) {
     const codeSuffix = c.extractCode ? ` · 码: \`${c.extractCode}\`` : "";
-    lines.push(`- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}`);
+    const confSuffix =
+      c.seasonConfidence && c.seasonConfidence !== "explicit"
+        ? ` · 季数置信: \`${c.seasonConfidence}\``
+        : "";
+    const filePreview =
+      c.fileNames && c.fileNames.length > 0
+        ? ` · 目录/文件: ${c.fileNames
+            .slice(0, 3)
+            .map((n) => formatInlineCode(n, 90))
+            .join(", ")}`
+        : "";
+    lines.push(
+      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}${confSuffix}${filePreview}`
+    );
   }
 
   const flagged = result.candidates.filter((c) => c.riskReasons.length > 0);
@@ -764,7 +810,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.2.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.2.1" },
         appCapabilities: {}
       });
 

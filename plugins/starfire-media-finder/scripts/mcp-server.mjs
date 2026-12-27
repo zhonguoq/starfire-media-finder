@@ -24555,6 +24555,57 @@ function formatEpisodeRanges(episodes) {
   return ranges.join(", ");
 }
 var VIDEO_EXT_RE = /\.(?:mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso)$/i;
+var FOLDER_SERIES_SIGNAL_RE = /\bS\d{1,2}\b|\bSeason\s*\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)\s*Season\b|第\s*[一二三四五六七八九十两\d]{1,3}\s*[季集话話]|第\s*[一二三四五六1-6]\s*期|全\s*[一二三四五六七八九十两\d]{1,3}\s*[季集话話期]|\bS\d{1,2}E[Pp]?\d{1,3}\b|(?:^|[\s【[［（(._-])[1-6]\s*期(?=$|[\s】\]］）)._+-])|\d{1,3}\s*[-~至到]\s*\d{1,3}\s*(?:TV|OVA|OAD)?(?:[集话話]|全集|完结)/i;
+var SEASON_SEGMENT_RE = /^(?:Season\s*0?(\d{1,2})|S0?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s*Season|第\s*([一二三四五六七八九十两\d]{1,3})\s*季|第\s*([一二三四五六1-6])\s*期|([1-6])\s*期)$/i;
+var SPECIALS_SEGMENT_RE = /^(?:Specials|Season\s*00?|OVA|OAD|SP|番外|剧场版)$/i;
+var SPECIALS_HINT_RE = /\b(?:ova|oad|specials?|sp)\b|剧场版|特典|番外|总集篇/i;
+function isSpecialsHint(text) {
+  return SPECIALS_HINT_RE.test(text);
+}
+function classifyCandidateSeasonSignal(candidate, info) {
+  const parsed = info ?? parseSeriesInfo(candidate.title, candidate.fileNames);
+  if (parsed.isMultiSeason) {
+    return { inferredSeasons: parsed.seasons, seasonConfidence: "explicit" };
+  }
+  if (parsed.seasons.length === 1) {
+    return { inferredSeasons: parsed.seasons, seasonConfidence: "explicit" };
+  }
+  const combinedText = [candidate.title, ...candidate.fileNames ?? []].join(" ");
+  if (isSpecialsHint(combinedText) && parsed.episodes.length === 0) {
+    return { inferredSeasons: [0], seasonConfidence: "ambiguous" };
+  }
+  if (parsed.episodes.length > 0 || parsed.isFullSeason) {
+    return { inferredSeasons: [], seasonConfidence: "inferred_default" };
+  }
+  return { inferredSeasons: [], seasonConfidence: "ambiguous" };
+}
+function extractSeasonNumberFromFolderPath(folderPath) {
+  const segments = folderPath.split("/").map((s) => s.trim()).filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    const match = seg.match(SEASON_SEGMENT_RE);
+    if (!match) continue;
+    const raw = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6];
+    if (!raw) continue;
+    const num = parseChineseNumber(raw);
+    if (num && num >= 1 && num <= MAX_SEASON_NUMBER) {
+      return num;
+    }
+  }
+  return void 0;
+}
+function stripTrailingSeasonFolderSegment(folderPath, options) {
+  const segments = folderPath.split("/").map((s) => s.trim()).filter(Boolean);
+  while (segments.length > 0) {
+    const tail = segments[segments.length - 1];
+    if (SEASON_SEGMENT_RE.test(tail) || options?.stripSpecials && SPECIALS_SEGMENT_RE.test(tail)) {
+      segments.pop();
+    } else {
+      break;
+    }
+  }
+  return segments.length > 0 ? `/${segments.join("/")}` : "";
+}
 function extractSeasonsAndEpisodesFromText(text) {
   const seasons = /* @__PURE__ */ new Set();
   const episodes = /* @__PURE__ */ new Set();
@@ -24571,7 +24622,7 @@ function extractSeasonsAndEpisodesFromText(text) {
     }
   }
   for (const m of masked.matchAll(
-    /第([一二三四五六七八九十两\d]{1,3})\s*[-~至到]\s*第?([一二三四五六七八九十两\d]{1,3})季/g
+    /第\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]?\s*[-~至到]\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]/g
   )) {
     const s1 = parseChineseNumber(m[1]);
     const s2 = parseChineseNumber(m[2]);
@@ -24580,7 +24631,7 @@ function extractSeasonsAndEpisodesFromText(text) {
       if (s2 > s1) isMultiSeasonPhrase = true;
     }
   }
-  for (const m of masked.matchAll(/全\s*([一二三四五六七八九十两\d]{1,2})\s*季/g)) {
+  for (const m of masked.matchAll(/全\s*([一二三四五六七八九十两\d]{1,3})\s*季/g)) {
     const n = parseChineseNumber(m[1]);
     if (n && n >= 2 && n <= MAX_SEASON_NUMBER) {
       addRange(seasons, 1, n, MAX_SEASON_NUMBER);
@@ -24599,9 +24650,21 @@ function extractSeasonsAndEpisodesFromText(text) {
     const s = Number(m[1]);
     if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
   }
-  for (const m of masked.matchAll(/第([一二三四五六七八九十两\d]{1,3})季/g)) {
+  for (const m of masked.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)\s*Season\b/gi)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/g)) {
     const s = parseChineseNumber(m[1]);
     if (s && s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/第\s*([一二三四五六1-6])\s*期/g)) {
+    const s = parseChineseNumber(m[1]);
+    if (s && s >= 1 && s <= 6) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/(?:^|[\s【[［（(._-])([1-6])\s*期(?=$|[\s】\]］）)._+-])/g)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= 6) seasons.add(s);
   }
   if (/全季/.test(masked)) {
     isFullSeasonPhrase = true;
@@ -24634,7 +24697,9 @@ function extractSeasonsAndEpisodesFromText(text) {
   for (const m of masked.matchAll(/第\s*(\d{1,3})\s*[-~至到]\s*第?\s*(\d{1,3})\s*[集话話]/g)) {
     addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
   }
-  for (const m of masked.matchAll(/(?:^|[\s【[［（(._-])(\d{1,3})\s*[-~至到]\s*(\d{1,3})\s*[集话話]/g)) {
+  for (const m of masked.matchAll(
+    /(?:^|[\s【[［（(._-])(\d{1,3})\s*[-~至到]\s*(\d{1,3})\s*(?:TV|OVA|OAD)?(?:[集话話]|全集|完结)/gi
+  )) {
     addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
   }
   for (const m of masked.matchAll(
@@ -24662,18 +24727,27 @@ function parseSeriesInfo(title, fileNames, fileListTruncated = false) {
   let isMultiSeason = fromTitle.isMultiSeasonPhrase || seasons.size > 1;
   let isFullSeason = fromTitle.isFullSeasonPhrase;
   let expectedTotalEpisodes = fromTitle.expectedTotalEpisodes;
+  let fileFullSeasonPhrase = false;
   if (fileNames && fileNames.length > 0) {
     const fileSeasons = /* @__PURE__ */ new Set();
     const fileEpisodes = /* @__PURE__ */ new Set();
     for (const file of fileNames) {
       const trimmed = file.trim();
       if (!trimmed) continue;
-      if (!VIDEO_EXT_RE.test(trimmed) && !/\bS\d{1,2}E[Pp]?\d{1,3}\b|第\d{1,3}[集话話]/i.test(trimmed)) {
+      if (!VIDEO_EXT_RE.test(trimmed) && !FOLDER_SERIES_SIGNAL_RE.test(trimmed)) {
         continue;
       }
       const parsed = extractSeasonsAndEpisodesFromText(trimmed);
       for (const s of parsed.seasons) fileSeasons.add(s);
       for (const e of parsed.episodes) fileEpisodes.add(e);
+      if (parsed.isMultiSeasonPhrase) isMultiSeason = true;
+      if (parsed.isFullSeasonPhrase) {
+        isFullSeason = true;
+        fileFullSeasonPhrase = true;
+      }
+      if (!expectedTotalEpisodes && parsed.expectedTotalEpisodes) {
+        expectedTotalEpisodes = parsed.expectedTotalEpisodes;
+      }
     }
     for (const s of fileSeasons) seasons.add(s);
     if (fileSeasons.size > 1) isMultiSeason = true;
@@ -24686,7 +24760,7 @@ function parseSeriesInfo(title, fileNames, fileListTruncated = false) {
   }
   const sortedSeasons = Array.from(seasons).sort((a, b) => a - b);
   const sortedEpisodes = Array.from(episodes).sort((a, b) => a - b);
-  const hasStrictFullSeasonMarker = Boolean(fromTitle.expectedTotalEpisodes) || /\bcomplete\b|全集|整季/i.test(title);
+  const hasStrictFullSeasonMarker = Boolean(expectedTotalEpisodes) || /\bcomplete\b|全集|整季/i.test(title) || fileFullSeasonPhrase && (fileNames ?? []).some((n) => /\bcomplete\b|全集|整季/i.test(n));
   if (sortedEpisodes.length > 0 && !hasStrictFullSeasonMarker) {
     isFullSeason = false;
   } else if (fromTitle.expectedTotalEpisodes && !fileListTruncated && fromTitle.episodes.size > 0 && fromTitle.episodes.size < fromTitle.expectedTotalEpisodes) {
@@ -24761,6 +24835,8 @@ function buildSeasonPacks(params) {
     seriesTitle,
     mediaType,
     requestedSeason,
+    seasonFrom,
+    seasonTo,
     episodeFrom,
     episodeTo,
     rememberedFolders,
@@ -24809,6 +24885,11 @@ function buildSeasonPacks(params) {
     if (requestedSeason !== void 0) {
       if (a === requestedSeason && b !== requestedSeason) return -1;
       if (b === requestedSeason && a !== requestedSeason) return 1;
+    }
+    if (seasonFrom !== void 0 && seasonTo !== void 0) {
+      const aIn = a >= seasonFrom && a <= seasonTo;
+      const bIn = b >= seasonFrom && b <= seasonTo;
+      if (aIn !== bIn) return aIn ? -1 : 1;
     }
     return a - b;
   });
@@ -26779,7 +26860,7 @@ var Pan115OfflineAdapter = class {
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
       const seg = segments[segIdx];
       const segAliases = options?.segmentAliases?.[segIdx] ?? [];
-      const allowPrefixVariant = segIdx === 0;
+      const allowPrefixVariant = segAliases.length > 0 || segments.length <= 2 && segIdx === 0;
       const listed = await this.listSubfolders(currentCid, cookie);
       if (!listed.ok) {
         return {
@@ -27105,7 +27186,7 @@ function sanitizeEnabledPlugins(raw) {
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version2 = (env.BANGUMI_APP_VERSION || "1.2.0").trim();
+  const version2 = (env.BANGUMI_APP_VERSION || "1.2.1").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version2} (${appUrl})`;
 }
@@ -27514,6 +27595,8 @@ function parseMediaIntent(rawQuery) {
     working = working.replace(yearMatch[0], " ");
   }
   let season;
+  let seasonFrom;
+  let seasonTo;
   let episode;
   let episodeFrom;
   let episodeTo;
@@ -27554,12 +27637,41 @@ function parseMediaIntent(rawQuery) {
     episode = Number(seMatch[2]);
     working = working.replace(seMatch[0], " ");
   } else {
-    const sMatch = working.match(/\bs(\d{1,2})\b/i) ?? working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/);
-    if (sMatch?.[1]) {
-      const parsedS = parseChineseNumber(sMatch[1]);
-      if (parsedS && parsedS >= 1 && parsedS <= 30) {
-        season = parsedS;
-        working = working.replace(sMatch[0], " ");
+    const multiSeasonRange = working.match(/\bs0?(\d{1,2})\s*[-~至到]\s*s?0?(\d{1,2})\b/i) ?? working.match(
+      /第\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]?\s*[-~至到]\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]/
+    );
+    const allSeasonsMatch = !multiSeasonRange ? working.match(/全\s*([一二三四五六七八九十两\d]{1,3})\s*季/) : null;
+    if (multiSeasonRange?.[1] && multiSeasonRange?.[2]) {
+      const s1 = parseChineseNumber(multiSeasonRange[1]);
+      const s2 = parseChineseNumber(multiSeasonRange[2]);
+      if (s1 && s2 && s1 >= 1 && s2 >= s1 && s2 <= 30) {
+        if (s2 > s1) {
+          seasonFrom = s1;
+          seasonTo = s2;
+        } else {
+          season = s1;
+        }
+        working = working.replace(multiSeasonRange[0], " ");
+      }
+    } else if (allSeasonsMatch?.[1]) {
+      const totalS = parseChineseNumber(allSeasonsMatch[1]);
+      if (totalS && totalS >= 1 && totalS <= 30) {
+        if (totalS > 1) {
+          seasonFrom = 1;
+          seasonTo = totalS;
+        } else {
+          season = 1;
+        }
+        working = working.replace(allSeasonsMatch[0], " ");
+      }
+    } else {
+      const sMatch = working.match(/\bs(\d{1,2})\b/i) ?? working.match(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/) ?? working.match(/第\s*([一二三四五六1-6])\s*期/) ?? working.match(/\b(\d{1,2})(?:st|nd|rd|th)\s*season\b/i);
+      if (sMatch?.[1]) {
+        const parsedS = parseChineseNumber(sMatch[1]);
+        if (parsedS && parsedS >= 1 && parsedS <= 30) {
+          season = parsedS;
+          working = working.replace(sMatch[0], " ");
+        }
       }
     }
     const rangeMatch = working.match(
@@ -27645,13 +27757,13 @@ function parseMediaIntent(rawQuery) {
     mediaType = "anime";
   } else if (DOCUMENTARY_HINTS.test(trimmed)) {
     mediaType = "documentary";
-  } else if (season !== void 0 || episode !== void 0 || episodeFrom !== void 0 || episodeTo !== void 0 || TV_HINTS.test(trimmed)) {
+  } else if (season !== void 0 || seasonFrom !== void 0 || seasonTo !== void 0 || episode !== void 0 || episodeFrom !== void 0 || episodeTo !== void 0 || TV_HINTS.test(trimmed)) {
     mediaType = "tv";
   } else if (MOVIE_HINTS.test(trimmed)) {
     mediaType = "movie";
   }
   const cleanedTitle = working.replace(/(?:更新至|更至)\s*第?\s*\d{1,3}\s*[集话話]/g, " ").replace(
-    /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕|所有的内容|所有内容|全部内容|更新的集数|最新集数|新集数|后面的|之后的|以后|之后)/gi,
+    /(?:帮我找一下|帮我找|给我找|搜一下|搜索|找一下|我想看|我要看|想看|下载|资源|网盘|百度网盘|115网盘|115|磁力|种子|高清|蓝光|原盘|全集|全部剧集|全部季|所有剧集|电影|美剧|日剧|韩剧|英剧|剧集|番剧|新番|动漫|动画|纪录片|字幕版|内嵌字幕|外挂字幕|所有的内容|所有内容|全部内容|更新的集数|最新集数|新集数|后面的|之后的|以后|之后)/gi,
     " "
   ).replace(/[《》「」【】[\]()（）,，。！？!?:：/]+/g, " ").replace(/\s+/g, " ").trim();
   return {
@@ -27660,6 +27772,8 @@ function parseMediaIntent(rawQuery) {
     mediaType,
     year,
     season,
+    seasonFrom,
+    seasonTo,
     episode,
     episodeFrom,
     episodeTo,
@@ -28259,7 +28373,8 @@ function filterAndRankCandidates(rawItems, options) {
         options.intent.cleanedTitle,
         options.metadata?.title,
         options.metadata?.originalTitle,
-        ...options.metadata?.aliases ?? []
+        ...options.metadata?.aliases ?? [],
+        ...options.extraReferenceTitles ?? []
       ].filter((s) => Boolean(s && s.trim().length > 0))
     )
   );
@@ -28383,12 +28498,18 @@ function filterAndRankCandidates(rawItems, options) {
 
 // src/search/aggregator.ts
 var MAX_PAN115_ENRICH_CANDIDATES = 8;
+var MAX_PAN115_ENRICH_MULTI_SEASON_CANDIDATES = 12;
+var MAX_SEARCH_KEYWORDS = 5;
+var KEYWORD_RECALL_CONCURRENCY = 4;
 var PAN115_ENRICH_CONCURRENCY = 4;
 function shouldReplaceTitleWithShareTitle(currentTitle, shareTitle) {
   const cur = currentTitle.trim();
   const next = shareTitle.trim();
   if (!next) return false;
   if (/^(?:名称|资源名称|片名|标题)\s*[:：]/i.test(cur)) return true;
+  if (parseSeriesInfo(next).seasons.length > 0 && parseSeriesInfo(cur).seasons.length === 0) {
+    return true;
+  }
   return next.length > cur.length + 4;
 }
 function riskRankPenalty(level) {
@@ -28446,8 +28567,8 @@ var SearchAggregator = class {
     }
     return inspectMap;
   }
-  async enrichPan115Candidates(candidates, preferredResolution, requiresMetadataConfirmation = false) {
-    const toInspect = candidates.filter((c) => c.sourceType === "pan115").slice(0, MAX_PAN115_ENRICH_CANDIDATES);
+  async enrichPan115Candidates(candidates, preferredResolution, requiresMetadataConfirmation = false, maxEnrichCandidates = MAX_PAN115_ENRICH_CANDIDATES) {
+    const toInspect = candidates.filter((c) => c.sourceType === "pan115").slice(0, maxEnrichCandidates);
     if (toInspect.length === 0) {
       return { candidates, deadCount: 0 };
     }
@@ -28470,9 +28591,12 @@ var SearchAggregator = class {
       const prevRiskPenalty = riskRankPenalty(updated.riskLevel);
       let bonus = 0;
       if (info.shareTitle && shouldReplaceTitleWithShareTitle(updated.title, info.shareTitle)) {
+        const isShorterSeasonOverride = info.shareTitle.trim().length <= updated.title.trim().length + 4 && !/^(?:名称|资源名称|片名|标题)\s*[:：]/i.test(updated.title.trim());
         updated.title = info.shareTitle;
-        updated.resolutionTags = extractResolutionTags(updated.title);
-        updated.subtitleTags = extractSubtitleTags(updated.title);
+        const extractedRes = extractResolutionTags(updated.title);
+        const extractedSub = extractSubtitleTags(updated.title);
+        updated.resolutionTags = isShorterSeasonOverride && extractedRes.length === 0 ? Array.from(prevRes) : isShorterSeasonOverride ? Array.from(/* @__PURE__ */ new Set([...prevRes, ...extractedRes])) : extractedRes;
+        updated.subtitleTags = isShorterSeasonOverride && extractedSub.length === 0 ? Array.from(prevSub) : isShorterSeasonOverride ? Array.from(/* @__PURE__ */ new Set([...prevSub, ...extractedSub])) : extractedSub;
         if (preferredResolution && updated.resolutionTags.includes(preferredResolution) && !prevRes.has(preferredResolution)) {
           bonus += 10;
         } else if (updated.resolutionTags.includes("4K") && !prevRes.has("4K") || updated.resolutionTags.includes("REMUX") && !prevRes.has("REMUX")) {
@@ -28534,47 +28658,101 @@ var SearchAggregator = class {
     return { candidates: reindexed, deadCount };
   }
   async search(options, runtimeContext) {
-    const resolved = await this.metadataService.resolve(options.query, {
+    const canonicalTrimmed = options.canonicalTitle?.trim();
+    const metadataQuery = canonicalTrimmed || options.query;
+    const resolved = await this.metadataService.resolve(metadataQuery, {
       mediaType: options.mediaType,
       year: options.year,
       season: options.season,
       includeNiche: options.allowNiche
     });
+    const rawQueryIntent = canonicalTrimmed && canonicalTrimmed !== options.query.trim() ? parseMediaIntent(options.query) : void 0;
     const intent = {
       ...resolved.intent,
-      preferredResolution: options.preferredResolution ?? resolved.intent.preferredResolution
+      rawQuery: options.query,
+      mediaType: options.mediaType ?? (rawQueryIntent && rawQueryIntent.mediaType !== "unknown" && resolved.intent.mediaType === "unknown" ? rawQueryIntent.mediaType : resolved.intent.mediaType),
+      year: options.year ?? resolved.intent.year ?? rawQueryIntent?.year,
+      season: options.season ?? resolved.intent.season ?? rawQueryIntent?.season,
+      seasonFrom: options.seasonFrom ?? resolved.intent.seasonFrom ?? rawQueryIntent?.seasonFrom,
+      seasonTo: options.seasonTo ?? resolved.intent.seasonTo ?? rawQueryIntent?.seasonTo,
+      episode: resolved.intent.episode ?? rawQueryIntent?.episode,
+      episodeFrom: options.episodeFrom ?? resolved.intent.episodeFrom ?? rawQueryIntent?.episodeFrom,
+      episodeTo: options.episodeTo ?? resolved.intent.episodeTo ?? rawQueryIntent?.episodeTo,
+      preferredResolution: options.preferredResolution ?? resolved.intent.preferredResolution ?? rawQueryIntent?.preferredResolution,
+      preferredSubtitle: resolved.intent.preferredSubtitle ?? rawQueryIntent?.preferredSubtitle
     };
-    const keywords = Array.from(
+    const explicitKeywords = (options.searchKeywords ?? []).map((k) => k.trim()).filter(Boolean);
+    const recallKeywords = explicitKeywords.length > 0 ? Array.from(new Set(explicitKeywords)).slice(0, MAX_SEARCH_KEYWORDS) : Array.from(
       new Set(
         [
           resolved.primary?.title,
           resolved.primary?.originalTitle,
+          options.canonicalTitle,
           intent.cleanedTitle
         ].filter((k) => Boolean(k && k.trim().length > 0))
       )
-    );
+    ).slice(0, MAX_SEARCH_KEYWORDS);
     const providerErrors = [];
-    const settled = await Promise.allSettled(
-      this.providers.map(async (provider) => {
-        try {
-          return await provider.search(keywords);
-        } catch (err) {
-          providerErrors.push({
-            provider: provider.name,
-            message: err.message
-          });
-          return [];
+    let rawItems = [];
+    if (explicitKeywords.length > 0) {
+      const tasks = [];
+      for (const kw of recallKeywords) {
+        for (const provider of this.providers) {
+          tasks.push({ provider, keyword: kw });
         }
-      })
-    );
-    const rawItems = settled.flatMap((res) => res.status === "fulfilled" ? res.value : []);
+      }
+      for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
+        const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          batch.map(async ({ provider, keyword }) => {
+            try {
+              return await provider.search([keyword]);
+            } catch (err) {
+              providerErrors.push({
+                provider: `${provider.name}(${keyword})`,
+                message: err.message
+              });
+              return [];
+            }
+          })
+        );
+        for (const res of settled) {
+          if (res.status === "fulfilled") {
+            rawItems.push(...res.value);
+          }
+        }
+      }
+    } else {
+      const settled = await Promise.allSettled(
+        this.providers.map(async (provider) => {
+          try {
+            return await provider.search(recallKeywords);
+          } catch (err) {
+            providerErrors.push({
+              provider: provider.name,
+              message: err.message
+            });
+            return [];
+          }
+        })
+      );
+      rawItems = settled.flatMap((res) => res.status === "fulfilled" ? res.value : []);
+    }
     const usedDemoMode = this.providers.length > 0 && this.providers.every((p) => Boolean(p.isDemo));
     const requestedMax = options.maxResults ?? 15;
     const shouldEnrich = !usedDemoMode && await this.canRunPan115Enrichment();
-    const preLimit = shouldEnrich ? Math.min(30, requestedMax + 6) : requestedMax;
+    const isMultiSeasonRecall = explicitKeywords.length > 0 && recallKeywords.length > 1 || intent.seasonFrom !== void 0 || intent.seasonTo !== void 0;
+    const enrichCap = isMultiSeasonRecall ? MAX_PAN115_ENRICH_MULTI_SEASON_CANDIDATES : MAX_PAN115_ENRICH_CANDIDATES;
+    const preLimit = shouldEnrich ? Math.min(30, requestedMax + (isMultiSeasonRecall ? 10 : 6)) : requestedMax;
+    const extraReferenceTitles = Array.from(
+      new Set(
+        [options.canonicalTitle, ...options.aliases ?? []].map((s) => s?.trim()).filter((s) => Boolean(s && s.length > 0))
+      )
+    );
     const filtered = filterAndRankCandidates(rawItems, {
       intent,
       metadata: resolved.primary,
+      extraReferenceTitles,
       sourceFilter: options.sourceFilter,
       maxResults: preLimit
     });
@@ -28584,18 +28762,44 @@ var SearchAggregator = class {
       const enriched = await this.enrichPan115Candidates(
         candidates,
         intent.preferredResolution,
-        Boolean(resolved.primary?.requiresManualConfirmation)
+        Boolean(resolved.primary?.requiresManualConfirmation),
+        enrichCap
       );
       filteredOutCount += enriched.deadCount;
       const sliced = enriched.candidates.slice(0, requestedMax);
       filteredOutCount += Math.max(0, enriched.candidates.length - sliced.length);
       candidates = sliced.map((c, idx) => ({ ...c, index: idx + 1 }));
     }
+    candidates = candidates.map((c) => {
+      const info = parseSeriesInfo(
+        c.title,
+        c.fileNames,
+        Boolean(
+          c.fileListTruncated || typeof c.fileCount === "number" && c.fileNames && c.fileCount > c.fileNames.length
+        )
+      );
+      const signal = classifyCandidateSeasonSignal(c, info);
+      return {
+        ...c,
+        inferredSeasons: signal.inferredSeasons,
+        seasonConfidence: signal.seasonConfidence
+      };
+    });
     const rememberedFolders = runtimeContext?.rememberedFolders ?? runtimeContext?.lookupRememberedFolders?.(resolved.primary, intent);
+    const rememberedFolderSummaries = runtimeContext?.lookupAllRememberedFolders?.(resolved.primary, intent) ?? (rememberedFolders ? Array.from(rememberedFolders.entries()).map(([seasonNumber, hint]) => ({
+      seasonNumber,
+      folderKind: seasonNumber >= 1 ? "season" : "bundle",
+      targetCid: hint.targetCid,
+      folderPath: hint.folderPath,
+      relativeFolderPath: hint.relativeFolderPath,
+      transferredEpisodes: hint.transferredEpisodes
+    })) : []);
     const seasonGroups = buildSeasonPacks({
-      seriesTitle: resolved.primary?.title ?? intent.cleanedTitle,
+      seriesTitle: resolved.primary?.title ?? options.canonicalTitle ?? intent.cleanedTitle,
       mediaType: resolved.primary?.mediaType ?? intent.mediaType,
       requestedSeason: options.season ?? intent.season,
+      seasonFrom: intent.seasonFrom,
+      seasonTo: intent.seasonTo,
       episodeFrom: options.episodeFrom ?? intent.episodeFrom,
       episodeTo: options.episodeTo ?? intent.episodeTo,
       rememberedFolders,
@@ -28607,6 +28811,8 @@ var SearchAggregator = class {
       intent,
       metadata: resolved.primary,
       metadataWarnings: resolved.warnings,
+      searchedKeywords: recallKeywords,
+      rememberedFolders: rememberedFolderSummaries.length > 0 ? rememberedFolderSummaries : void 0,
       candidates,
       seasonGroups,
       totalRawCount: rawItems.length,
@@ -29548,6 +29754,23 @@ var ManagedPanSouProvider = class {
 // src/storage/series-folders.ts
 import { existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { join as join3 } from "node:path";
+var VALID_FOLDER_KINDS = /* @__PURE__ */ new Set(["season", "specials", "bundle"]);
+function inferFolderKind(seasonNumber, folderPath, explicitKind) {
+  if (explicitKind && VALID_FOLDER_KINDS.has(explicitKind)) {
+    return explicitKind;
+  }
+  if (seasonNumber >= 1) {
+    return "season";
+  }
+  if (folderPath) {
+    const segments = folderPath.split("/").map((s) => s.trim()).filter(Boolean);
+    const tail = segments[segments.length - 1];
+    if (tail && SPECIALS_SEGMENT_RE.test(tail)) {
+      return "specials";
+    }
+  }
+  return "bundle";
+}
 var STORE_FILENAME = "series-folders.json";
 var MAX_ENTRIES = 500;
 var MAX_EPISODES_PER_ENTRY = 500;
@@ -29599,6 +29822,7 @@ var SeriesFolderStore = class {
         seriesTitle: e.seriesTitle,
         aliases: Array.isArray(e.aliases) ? e.aliases.filter((a) => typeof a === "string" && a.trim().length > 0).slice(0, 20) : [],
         seasonNumber: e.seasonNumber,
+        folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind),
         baseCid: typeof e.baseCid === "string" && /^\d+$/.test(e.baseCid) ? e.baseCid : "0",
         targetCid: e.targetCid,
         folderPath: e.folderPath,
@@ -29637,36 +29861,92 @@ var SeriesFolderStore = class {
     const entries = this.getCurrentEntries();
     const targetSeason = lookup.seasonNumber;
     if (targetSeason === void 0) return void 0;
+    const targetKind = inferFolderKind(targetSeason, void 0, lookup.folderKind);
+    const matchesTarget = (e) => e.seasonNumber === targetSeason && inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) === targetKind;
     if (isCanonicalExternalId(lookup.externalId)) {
-      const exact = entries.find(
-        (e) => e.seasonNumber === targetSeason && e.externalId === lookup.externalId
-      );
+      const exact = entries.find((e) => matchesTarget(e) && e.externalId === lookup.externalId);
       if (exact) return exact;
     }
-    return entries.find((e) => e.seasonNumber === targetSeason && entryMatchesSeries(e, lookup));
+    return entries.find((e) => matchesTarget(e) && entryMatchesSeries(e, lookup));
   }
   findAllForSeries(lookup) {
     const entries = this.getCurrentEntries();
     const out = /* @__PURE__ */ new Map();
+    const isEligible = (e) => inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) !== "specials";
     for (const e of entries) {
-      if (isCanonicalExternalId(lookup.externalId) && e.externalId === lookup.externalId && !out.has(e.seasonNumber)) {
+      if (isEligible(e) && isCanonicalExternalId(lookup.externalId) && e.externalId === lookup.externalId && !out.has(e.seasonNumber)) {
         out.set(e.seasonNumber, e);
       }
     }
     for (const e of entries) {
-      if (!out.has(e.seasonNumber) && entryMatchesSeries(e, lookup)) {
+      if (isEligible(e) && !out.has(e.seasonNumber) && entryMatchesSeries(e, lookup)) {
         out.set(e.seasonNumber, e);
       }
     }
     return out;
   }
+  listAllForSeries(lookup) {
+    const entries = this.getCurrentEntries();
+    const byKey = /* @__PURE__ */ new Map();
+    const keyOf = (e) => `${e.seasonNumber}:${inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)}`;
+    for (const e of entries) {
+      const key = keyOf(e);
+      if (isCanonicalExternalId(lookup.externalId) && e.externalId === lookup.externalId && !byKey.has(key)) {
+        byKey.set(key, {
+          ...e,
+          folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)
+        });
+      }
+    }
+    for (const e of entries) {
+      const key = keyOf(e);
+      if (!byKey.has(key) && entryMatchesSeries(e, lookup)) {
+        byKey.set(key, {
+          ...e,
+          folderKind: inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind)
+        });
+      }
+    }
+    const kindOrder = {
+      season: 0,
+      specials: 1,
+      bundle: 2
+    };
+    return Array.from(byKey.values()).sort((a, b) => {
+      const ka = inferFolderKind(a.seasonNumber, a.relativeFolderPath ?? a.folderPath, a.folderKind);
+      const kb = inferFolderKind(b.seasonNumber, b.relativeFolderPath ?? b.folderPath, b.folderKind);
+      if (a.seasonNumber >= 1 && b.seasonNumber >= 1) return a.seasonNumber - b.seasonNumber;
+      if (a.seasonNumber >= 1) return -1;
+      if (b.seasonNumber >= 1) return 1;
+      return kindOrder[ka] - kindOrder[kb];
+    });
+  }
+  findByTargetCid(targetCid) {
+    const cleanCid = targetCid.trim();
+    if (!cleanCid) return void 0;
+    const found = this.getCurrentEntries().find((e) => e.targetCid === cleanCid);
+    if (!found) return void 0;
+    return {
+      ...found,
+      folderKind: inferFolderKind(
+        found.seasonNumber,
+        found.relativeFolderPath ?? found.folderPath,
+        found.folderKind
+      )
+    };
+  }
   remember(record2) {
     if (!/^\d+$/.test(record2.targetCid)) {
       throw new Error(`Invalid targetCid for series folder memory: ${record2.targetCid}`);
     }
+    const targetKind = inferFolderKind(
+      record2.seasonNumber,
+      record2.relativeFolderPath ?? record2.folderPath,
+      record2.folderKind
+    );
     const entries = [...this.getCurrentEntries()];
     const existingIdx = entries.findIndex(
-      (e) => e.seasonNumber === record2.seasonNumber && entryMatchesSeries(e, record2)
+      (e) => e.seasonNumber === record2.seasonNumber && inferFolderKind(e.seasonNumber, e.relativeFolderPath ?? e.folderPath, e.folderKind) === targetKind && entryMatchesSeries(e, record2)
     );
     const cleanAliases = Array.from(
       new Set(
@@ -29688,6 +29968,7 @@ var SeriesFolderStore = class {
       seriesTitle: record2.seriesTitle.trim(),
       aliases: cleanAliases,
       seasonNumber: record2.seasonNumber,
+      folderKind: targetKind,
       baseCid: /^\d+$/.test(record2.baseCid) ? record2.baseCid : "0",
       targetCid: record2.targetCid,
       folderPath: record2.folderPath.trim(),
@@ -29851,7 +30132,14 @@ var OsKeychainSecretStore = class {
 var RESULTS_CARD_RESOURCE_URI = "ui://media-finder/results-card.html";
 var MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 function escapeMarkdownCell(text) {
-  return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ").trim();
+  return text.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ").trim();
+}
+function formatInlineCode(text, maxLen) {
+  let clean = Array.from(text, (ch) => ch.charCodeAt(0) < 32 ? " " : ch).join("").replace(/`/g, "'").replace(/\s+/g, " ").trim();
+  if (maxLen && clean.length > maxLen) {
+    clean = clean.slice(0, maxLen).trim();
+  }
+  return `\`${clean}\``;
 }
 function formatCliMarkdownResults(result) {
   const lines = [];
@@ -29870,6 +30158,18 @@ function formatCliMarkdownResults(result) {
     }
   } else {
     lines.push(`### \u{1F50E} \u68C0\u7D22\u7ED3\u679C\uFF1A${result.intent.cleanedTitle}`);
+  }
+  if (result.searchedKeywords && result.searchedKeywords.length > 1) {
+    lines.push(
+      `- **\u5E76\u53D1\u68C0\u7D22\u8BCD (${result.searchedKeywords.length})**: ${result.searchedKeywords.map((k) => formatInlineCode(k, 80)).join(" \xB7 ")}`
+    );
+  }
+  if (result.rememberedFolders && result.rememberedFolders.length > 0) {
+    const folderSummary = result.rememberedFolders.map((f) => {
+      const label = f.folderKind === "specials" ? "Specials" : f.seasonNumber === 0 ? "\u591A\u5B63\u5408\u96C6" : `S${String(f.seasonNumber).padStart(2, "0")}`;
+      return `${label}: ${formatInlineCode(f.folderPath, 160)} (cid:${formatInlineCode(f.targetCid, 32)})`;
+    }).join(" \xB7 ");
+    lines.push(`- **115 \u5DF2\u6709\u8BB0\u5FC6\u76EE\u5F55**: ${folderSummary}`);
   }
   if (result.metadataWarnings && result.metadataWarnings.length > 0) {
     const flattened = result.metadataWarnings.map((w) => w.replace(/\r?\n/g, " ").trim()).filter(Boolean).join("\uFF1B");
@@ -29935,7 +30235,11 @@ function formatCliMarkdownResults(result) {
   lines.push("\n**\u5019\u9009\u5F15\u7528\u7D22\u5F15\uFF08\u53EF\u76F4\u63A5\u6309\u7F16\u53F7\u6216\u94FE\u63A5\u8F6C\u5B58\uFF09**\uFF1A");
   for (const c of result.candidates) {
     const codeSuffix = c.extractCode ? ` \xB7 \u7801: \`${c.extractCode}\`` : "";
-    lines.push(`- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}`);
+    const confSuffix = c.seasonConfidence && c.seasonConfidence !== "explicit" ? ` \xB7 \u5B63\u6570\u7F6E\u4FE1: \`${c.seasonConfidence}\`` : "";
+    const filePreview = c.fileNames && c.fileNames.length > 0 ? ` \xB7 \u76EE\u5F55/\u6587\u4EF6: ${c.fileNames.slice(0, 3).map((n) => formatInlineCode(n, 90)).join(", ")}` : "";
+    lines.push(
+      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}${confSuffix}${filePreview}`
+    );
   }
   const flagged = result.candidates.filter((c) => c.riskReasons.length > 0);
   if (flagged.length > 0) {
@@ -30575,7 +30879,7 @@ function renderResultsCardHtml(initialPayload) {
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.2.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.2.1" },
         appCapabilities: {}
       });
 
@@ -30876,7 +31180,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
   }
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.2.0"
+    version: "1.2.1"
   });
   server.resource(
     "media-results-card",
@@ -30938,11 +31242,18 @@ ${JSON.stringify(fallbackPayload, null, 2)}
     "Normalize media title, query PanSou/multi-source providers, deduplicate & risk-check candidates, and return CLI Markdown + MCP App UI card data.",
     {
       query: external_exports.string().min(1).describe("Natural-language media request."),
+      canonicalTitle: external_exports.string().min(1).max(160).optional().describe("Optional Agent-extracted canonical title used for metadata resolution & ranking."),
+      aliases: external_exports.array(external_exports.string().min(1).max(160)).max(8).optional().describe("Optional Agent-extracted title aliases (original name, short name, romaji/English)."),
       mediaType: external_exports.enum(["movie", "tv", "anime", "documentary", "niche", "unknown"]).optional(),
       year: external_exports.number().int().min(1900).max(2035).optional(),
       season: external_exports.number().int().min(1).max(99).optional(),
+      seasonFrom: external_exports.number().int().min(1).max(30).optional().describe("Optional starting season (inclusive) for multi-season requests."),
+      seasonTo: external_exports.number().int().min(1).max(30).optional().describe("Optional ending season (inclusive) for multi-season requests."),
       episodeFrom: external_exports.number().int().min(1).max(500).optional().describe("Optional starting episode (inclusive) for incremental catch-up."),
       episodeTo: external_exports.number().int().min(1).max(500).optional().describe("Optional ending episode (inclusive) for incremental catch-up."),
+      searchKeywords: external_exports.array(external_exports.string().min(1).max(160)).min(1).max(5).optional().describe(
+        "Optional Agent-supplied search keywords (up to 5) queried concurrently per keyword and merged/deduplicated (e.g. ['ReZero \u7B2C\u4E00\u5B63', 'ReZero \u7B2C\u4E8C\u5B63', 'ReZero \u7B2C\u56DB\u5B63', 'ReZero OVA'])."
+      ),
       preferredResolution: external_exports.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: external_exports.array(external_exports.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
       maxResults: external_exports.number().int().min(1).max(30).optional(),
@@ -30952,16 +31263,31 @@ ${JSON.stringify(fallbackPayload, null, 2)}
       try {
         const activeCfg = getActiveConfig();
         const activeAggregator = deps.config || deps.providers ? searchAggregator : new SearchAggregator(metadataService, buildProvidersFromConfig(activeCfg), pan115Inspector);
+        const buildLookup = (metadata, intent) => ({
+          externalId: metadata?.externalId,
+          seriesTitle: metadata?.title ?? args.canonicalTitle ?? intent.cleanedTitle,
+          aliases: [
+            intent.cleanedTitle,
+            ...args.canonicalTitle ? [args.canonicalTitle] : [],
+            ...args.aliases ?? [],
+            ...metadata?.originalTitle ? [metadata.originalTitle] : [],
+            ...metadata?.aliases ?? []
+          ]
+        });
         const result = await activeAggregator.search(args, {
-          lookupRememberedFolders: (metadata, intent) => seriesFolderStore.findAllForSeries({
-            externalId: metadata?.externalId,
-            seriesTitle: metadata?.title ?? intent.cleanedTitle,
-            aliases: [
-              intent.cleanedTitle,
-              ...metadata?.originalTitle ? [metadata.originalTitle] : [],
-              ...metadata?.aliases ?? []
-            ]
-          }),
+          lookupRememberedFolders: (metadata, intent) => seriesFolderStore.findAllForSeries(buildLookup(metadata, intent)),
+          lookupAllRememberedFolders: (metadata, intent) => seriesFolderStore.listAllForSeries(buildLookup(metadata, intent)).map((e) => ({
+            seasonNumber: e.seasonNumber,
+            folderKind: inferFolderKind(
+              e.seasonNumber,
+              e.relativeFolderPath ?? e.folderPath,
+              e.folderKind
+            ),
+            targetCid: e.targetCid,
+            folderPath: e.folderPath,
+            relativeFolderPath: e.relativeFolderPath,
+            transferredEpisodes: e.transferredEpisodes
+          })),
           defaultRootLabel: activeCfg.pan115DefaultFolderLabel
         });
         const safeResult = redactUnknown(result);
@@ -31182,9 +31508,10 @@ ${JSON.stringify(fallbackPayload, null, 2)}
   );
   server.tool(
     "save_115_season_pack",
-    "Ensure/create a single 115 season folder and batch-transfer an organized season pack's share/offline links into that exact same cid. Accepts packId from the latest search_media_resources seasonGroups, candidateIndices, or explicit items. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
+    "Ensure/create dedicated 115 season folder(s) and transfer organized season pack(s) into each season's own cid. Supports packId, packIds (multiple seasons in one confirmed call), candidateIndices, or explicit items with automatic mixed-season partitioning and CID-hijack protection. Auto-returns a QR login URL (openBrowser: false) if unauthenticated. Write operation gated by explicit approval.",
     {
       packId: external_exports.string().min(1).max(64).optional().describe("Season pack ID (e.g. 'season-01') from the latest search_media_resources seasonGroups."),
+      packIds: external_exports.array(external_exports.string().min(1).max(64)).min(1).max(12).optional().describe("Multiple season packIds from the latest search (e.g. ['season-01', 'season-02', 'season-04']) to save each season into its own dedicated 115 folder in one confirmed call."),
       candidateIndices: external_exports.array(external_exports.number().int().min(1).max(50)).min(1).max(20).optional().describe("Optional explicit 1-based candidate indices from latest search_media_resources result."),
       items: external_exports.array(
         external_exports.object({
@@ -31198,115 +31525,455 @@ ${JSON.stringify(fallbackPayload, null, 2)}
       existingTargetCid: external_exports.string().regex(/^\d+$/, "existingTargetCid must contain digits only").optional().describe("Optional existing 115 season folder cid to resume into directly without creating duplicates."),
       episodeFrom: external_exports.number().int().min(1).max(500).optional().describe("Optional starting episode (inclusive) for selective catch-up transfer."),
       episodeTo: external_exports.number().int().min(1).max(500).optional().describe("Optional ending episode (inclusive) for selective catch-up transfer."),
+      seasonPlans: external_exports.array(
+        external_exports.object({
+          seasonNumber: external_exports.number().int().min(0).max(30).describe("Target season number (1..30 for seasons, 0 for Specials/OVA/SP or multi-season bundle)."),
+          folderKind: external_exports.enum(["season", "specials", "bundle"]).optional().describe("Directory kind: 'season' (S01+), 'specials' (OVA/SP/\u5267\u573A\u7248 under /\u5267\u540D/Specials), or 'bundle' (multi-season root)."),
+          folderPath: external_exports.string().min(1).max(240).describe("Explicit destination 115 folder path relative to baseCid (e.g. '/ReZero/Season 01', '/ReZero/Specials')."),
+          candidateIndices: external_exports.array(external_exports.number().int().min(1).max(50)).min(1).max(20).optional(),
+          items: external_exports.array(
+            external_exports.object({
+              url: external_exports.string().min(1),
+              extractCode: external_exports.string().max(16).optional(),
+              label: external_exports.string().max(200).optional()
+            })
+          ).min(1).max(20).optional(),
+          existingTargetCid: external_exports.string().regex(/^\d+$/, "existingTargetCid must contain digits only").optional(),
+          episodeFrom: external_exports.number().int().min(1).max(500).optional(),
+          episodeTo: external_exports.number().int().min(1).max(500).optional()
+        })
+      ).min(1).max(12).optional().describe(
+        "Preferred explicit Agent-decided routing plans per season or Specials directory. Each plan keeps its explicit folderPath without regex re-partitioning, while enforcing full risk/channel/CID-ownership checks."
+      ),
       confirmedManualReview: external_exports.boolean().optional().describe("Confirm manual review for any magnet/ed2k items included in the season pack."),
       remoteAccess: external_exports.enum(["local", "tunnel"]).optional().describe("If 115 auth is missing/expired, choose 'local' or 'tunnel' for the auto-generated QR login URL (never pops desktop browser).")
     },
     async (args) => {
       try {
-        let targetFolderPath = args.folderPath?.trim();
-        let targetCidOverride = args.existingTargetCid?.trim();
-        let effectiveEpisodeFrom = args.episodeFrom;
-        let effectiveEpisodeTo = args.episodeTo;
-        let matchedSeasonNumber = lastSearchResult?.intent.season ?? 1;
-        const resolvedItems = [];
-        if (args.items && args.items.length > 0) {
-          for (const item of args.items) {
-            const trimmedUrl = item.url.trim();
-            const normUrl = normalizeUrlForDedup(trimmedUrl);
-            const cachedMatch = lastSearchResult?.candidates.find(
-              (c) => normalizeUrlForDedup(c.url) === normUrl
-            );
-            if (cachedMatch?.riskLevel === "high") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `\u94FE\u63A5 #${cachedMatch.index} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002`
-                  }
-                ]
-              };
-            }
-            const sourceType = detectSourceType(trimmedUrl);
-            if (sourceType === "baidu" || sourceType === "quark") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `\u68C0\u6D4B\u5230\u975E 115 \u6E20\u9053\u94FE\u63A5\uFF08\u6765\u6E90\uFF1A${sourceType}\uFF09\uFF0Csave_115_season_pack \u4EC5\u652F\u6301 115 \u5206\u4EAB\u6216\u78C1\u529B/\u7535\u9A74/\u76F4\u94FE\u79BB\u7EBF\u8D44\u6E90\u3002`
-                  }
-                ]
-              };
-            }
-            const risk = assessCandidateRisk(
-              {
-                provider: "manual",
-                title: item.label ?? cachedMatch?.title ?? "",
-                url: trimmedUrl,
-                extractCode: item.extractCode
-              },
-              sourceType
-            );
-            if (risk.riskLevel === "high") {
-              return {
-                isError: true,
-                content: [
-                  {
-                    type: "text",
-                    text: `\u68C0\u6D4B\u5230\u9AD8\u98CE\u9669\u94FE\u63A5\uFF08${risk.riskReasons.join("\uFF1B")}\uFF09\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002`
-                  }
-                ]
-              };
-            }
-            resolvedItems.push({
+        const isTrailingLeafSegment = (seg) => SEASON_SEGMENT_RE.test(seg) || SPECIALS_SEGMENT_RE.test(seg);
+        const formatJobSeasonLabel = (seasonNumber, folderKind) => folderKind === "specials" ? "Specials (OVA/SP)" : seasonNumber === 0 ? "\u591A\u5B63\u5408\u96C6" : `\u7B2C ${seasonNumber} \u5B63`;
+        const sanitizePlanFolderPath = (rawPath) => {
+          const rawSegs = rawPath.split("/").map((s) => s.trim()).filter(Boolean);
+          const cleanSegs = [];
+          for (const seg of rawSegs) {
+            if (seg === "." || seg === "..") return null;
+            const cleaned = sanitizeFolderSegment(seg, "");
+            if (!cleaned) return null;
+            cleanSegs.push(cleaned);
+          }
+          if (cleanSegs.length === 0) return null;
+          return `/${cleanSegs.join("/")}`;
+        };
+        const cidMatchesJob = (owner, seasonNumber, folderKind, seriesLookup) => {
+          const ownerKind = inferFolderKind(
+            owner.seasonNumber,
+            owner.relativeFolderPath ?? owner.folderPath,
+            owner.folderKind
+          );
+          if (owner.seasonNumber !== seasonNumber || ownerKind !== folderKind) {
+            return false;
+          }
+          if (seriesLookup?.seriesTitle) {
+            return entryMatchesSeries(owner, {
+              externalId: seriesLookup.externalId,
+              seriesTitle: seriesLookup.seriesTitle,
+              aliases: seriesLookup.aliases
+            });
+          }
+          return true;
+        };
+        const explicitTargetFolderPath = args.folderPath?.trim();
+        const explicitFolderSeason = explicitTargetFolderPath ? extractSeasonNumberFromFolderPath(explicitTargetFolderPath) : void 0;
+        const explicitCidOverride = args.existingTargetCid?.trim();
+        const defaultSeriesFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
+        const seriesBaseFallback = `/${sanitizeFolderSegment(defaultSeriesFallback || "StarfireSeries", "StarfireSeries")}`;
+        const jobs = [];
+        const buildItemRiskError = (item) => {
+          const trimmedUrl = item.url.trim();
+          const normUrl = normalizeUrlForDedup(trimmedUrl);
+          const cachedMatch = lastSearchResult?.candidates.find(
+            (c) => normalizeUrlForDedup(c.url) === normUrl
+          );
+          if (cachedMatch?.riskLevel === "high") {
+            return { error: `\u94FE\u63A5 #${cachedMatch.index} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002` };
+          }
+          const sourceType = detectSourceType(trimmedUrl);
+          if (sourceType === "baidu" || sourceType === "quark") {
+            return {
+              error: `\u68C0\u6D4B\u5230\u975E 115 \u6E20\u9053\u94FE\u63A5\uFF08\u6765\u6E90\uFF1A${sourceType}\uFF09\uFF0Csave_115_season_pack \u4EC5\u652F\u6301 115 \u5206\u4EAB\u6216\u78C1\u529B/\u7535\u9A74/\u76F4\u94FE\u79BB\u7EBF\u8D44\u6E90\u3002`
+            };
+          }
+          const risk = assessCandidateRisk(
+            {
+              provider: "manual",
+              title: item.label ?? cachedMatch?.title ?? "",
+              url: trimmedUrl,
+              extractCode: item.extractCode
+            },
+            sourceType
+          );
+          if (risk.riskLevel === "high") {
+            return { error: `\u68C0\u6D4B\u5230\u9AD8\u98CE\u9669\u94FE\u63A5\uFF08${risk.riskReasons.join("\uFF1B")}\uFF09\uFF0C\u5DF2\u963B\u6B62\u6279\u91CF\u8F6C\u5B58\u3002` };
+          }
+          return {
+            resolved: {
               candidateIndex: cachedMatch?.index,
               url: trimmedUrl,
               extractCode: item.extractCode,
-              label: item.label
+              label: item.label?.trim() || cachedMatch?.title,
+              fileNames: cachedMatch?.fileNames
+            }
+          };
+        };
+        const partitionItemsIntoJobs = (itemsToRoute, baseFolderArg) => {
+          const detectedSeasons = itemsToRoute.map((item) => {
+            const info = parseSeriesInfo(item.label ?? "", item.fileNames);
+            if (info.isMultiSeason) return 0;
+            if (info.seasons.length === 1) return info.seasons[0];
+            return void 0;
+          });
+          const distinctExplicit = new Set(
+            detectedSeasons.filter((s) => s !== void 0)
+          );
+          const singleDetected = distinctExplicit.size === 1 ? Array.from(distinctExplicit)[0] : void 0;
+          const shouldPartition = distinctExplicit.size > 1 || singleDetected !== void 0 && (explicitFolderSeason !== void 0 && singleDetected !== explicitFolderSeason || explicitFolderSeason === void 0 && singleDetected >= 1);
+          if (shouldPartition) {
+            const strippedBase = baseFolderArg ? stripTrailingSeasonFolderSegment(baseFolderArg) : "";
+            const basePath = strippedBase || seriesBaseFallback;
+            const buckets = /* @__PURE__ */ new Map();
+            const fallbackSeason = explicitFolderSeason ?? (distinctExplicit.size === 1 ? singleDetected : void 0) ?? lastSearchResult?.intent.season ?? 1;
+            for (let i = 0; i < itemsToRoute.length; i += 1) {
+              const s = detectedSeasons[i] ?? fallbackSeason;
+              const list = buckets.get(s) ?? [];
+              list.push(itemsToRoute[i]);
+              buckets.set(s, list);
+            }
+            const sortedSeasons = Array.from(buckets.keys()).sort((a, b) => {
+              if (a === 0) return 1;
+              if (b === 0) return -1;
+              return a - b;
+            });
+            const singleJobResult = sortedSeasons.length === 1;
+            return sortedSeasons.map((seasonNum) => {
+              const folderPath = seasonNum === 0 ? basePath : `${basePath}/Season ${String(seasonNum).padStart(2, "0")}`;
+              const cidOwner = explicitCidOverride ? seriesFolderStore.findByTargetCid(explicitCidOverride) : void 0;
+              const folderKind = inferFolderKind(seasonNum, folderPath);
+              const cidConflictsWithSeason = Boolean(cidOwner) && !cidMatchesJob(cidOwner, seasonNum, folderKind);
+              const allowExplicitCid = singleJobResult && explicitCidOverride && !cidConflictsWithSeason && (explicitFolderSeason === void 0 || explicitFolderSeason === seasonNum);
+              return {
+                seasonNumber: seasonNum,
+                folderKind,
+                folderPath,
+                targetCidOverride: allowExplicitCid ? explicitCidOverride : void 0,
+                episodeFrom: args.episodeFrom,
+                episodeTo: args.episodeTo,
+                items: buckets.get(seasonNum)
+              };
             });
           }
-          if (!targetFolderPath) {
-            const rawFallback = lastSearchResult?.metadata?.title ?? lastSearchResult?.intent.cleanedTitle;
-            targetFolderPath = `/${sanitizeFolderSegment(rawFallback || "StarfireSeries", "StarfireSeries")}`;
-          }
-        } else if (args.packId) {
-          const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === args.packId);
-          if (!pack || !lastSearchResult) {
-            return {
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: `\u672A\u5728\u6700\u8FD1\u68C0\u7D22\u7ED3\u679C\u4E2D\u627E\u5230\u6253\u5305\u65B9\u6848 \`${args.packId}\`\uFF08\u53EF\u80FD\u5DF2\u91CD\u542F\u6216\u672A\u68C0\u7D22\uFF09\u3002\u8BF7\u91CD\u65B0\u8C03\u7528 search_media_resources \u6216\u76F4\u63A5\u4F20\u5165 items\u3002`
-                }
-              ]
-            };
-          }
-          targetFolderPath = targetFolderPath || pack.recommendedFolderPath;
-          targetCidOverride = targetCidOverride || pack.existingTargetCid;
-          effectiveEpisodeFrom = effectiveEpisodeFrom ?? pack.episodeFrom;
-          effectiveEpisodeTo = effectiveEpisodeTo ?? pack.episodeTo;
-          matchedSeasonNumber = pack.seasonNumber;
-          for (const idx of pack.candidateIndices) {
-            const cand = lastSearchResult.candidates.find((c) => c.index === idx);
-            if (!cand) continue;
-            if (cand.riskLevel === "high") {
+          const resolvedSeason = explicitFolderSeason ?? singleDetected ?? lastSearchResult?.intent.season ?? 1;
+          const resolvedFolderPath = baseFolderArg || seriesBaseFallback;
+          const resolvedKind = inferFolderKind(resolvedSeason, resolvedFolderPath);
+          const cidOwnerSingle = explicitCidOverride ? seriesFolderStore.findByTargetCid(explicitCidOverride) : void 0;
+          const safeSingleCidOverride = explicitCidOverride && (!cidOwnerSingle || cidMatchesJob(cidOwnerSingle, resolvedSeason, resolvedKind)) ? explicitCidOverride : void 0;
+          return [
+            {
+              seasonNumber: resolvedSeason,
+              folderKind: resolvedKind,
+              folderPath: resolvedFolderPath,
+              targetCidOverride: safeSingleCidOverride,
+              episodeFrom: args.episodeFrom,
+              episodeTo: args.episodeTo,
+              items: itemsToRoute
+            }
+          ];
+        };
+        const requestedPackIds = Array.from(
+          new Set([
+            ...args.packIds ?? [],
+            ...args.packId ? [args.packId] : []
+          ].map((id) => id.trim()).filter(Boolean))
+        );
+        if (args.seasonPlans && args.seasonPlans.length > 0) {
+          const metaForPlan = lastSearchResult?.metadata;
+          const activeCfgForPlan = getActiveConfig();
+          const rootLabelClean = activeCfgForPlan.pan115DefaultCid !== "0" && activeCfgForPlan.pan115DefaultFolderLabel ? `/${activeCfgForPlan.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}` : "";
+          for (const plan of args.seasonPlans) {
+            if (plan.seasonNumber >= 1 && plan.folderKind === "specials") {
               return {
                 isError: true,
                 content: [
                   {
                     type: "text",
-                    text: `\u6253\u5305\u65B9\u6848 \`${args.packId}\` \u4E2D\u7684\u5019\u9009 #${idx} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u81EA\u52A8\u6279\u91CF\u8F6C\u5B58\u3002`
+                    text: `seasonPlans \u914D\u7F6E\u51B2\u7A81\uFF1AseasonNumber=${plan.seasonNumber} \u4E0D\u80FD\u4E0E folderKind="specials" \u540C\u65F6\u4F7F\u7528\u3002Specials/OVA/SP \u8BF7\u4F7F\u7528 seasonNumber: 0 \u4E14 folderKind: "specials"\u3002`
                   }
                 ]
               };
             }
-            resolvedItems.push({
-              candidateIndex: cand.index,
-              label: cand.title,
-              url: cand.url,
-              extractCode: cand.extractCode
+            if (plan.seasonNumber === 0 && plan.folderKind === "season") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans \u914D\u7F6E\u51B2\u7A81\uFF1AseasonNumber=0 \u4E0D\u80FD\u4E0E folderKind="season" \u540C\u65F6\u4F7F\u7528\u3002\u5E38\u89C4\u5206\u5B63\u8BF7\u4F7F\u7528 seasonNumber >= 1\uFF0CSpecials \u8BF7\u4F7F\u7528 folderKind="specials"\uFF0C\u591A\u5B63\u5408\u96C6\u8BF7\u4F7F\u7528 folderKind="bundle"\u3002`
+                  }
+                ]
+              };
+            }
+            if (plan.seasonNumber >= 1 && plan.folderKind === "bundle") {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans \u914D\u7F6E\u51B2\u7A81\uFF1AseasonNumber=${plan.seasonNumber} \u4E0D\u80FD\u4E0E folderKind="bundle" \u540C\u65F6\u4F7F\u7528\u3002\u591A\u5B63\u5408\u96C6\u8BF7\u4F7F\u7528 seasonNumber: 0 \u4E14 folderKind: "bundle"\u3002`
+                  }
+                ]
+              };
+            }
+            const cleanFolderPath = sanitizePlanFolderPath(plan.folderPath);
+            if (!cleanFolderPath) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans \u4E2D\u7684 folderPath ${formatInlineCode(plan.folderPath, 120)} \u6E05\u6D17\u540E\u4E3A\u7A7A\u6216\u975E\u6CD5\uFF0C\u8BF7\u63D0\u4F9B\u5408\u6CD5\u76EE\u5F55\u8DEF\u5F84\uFF08\u5982 '/\u5267\u540D/Season 01' \u6216 '/\u5267\u540D/Specials'\uFF09\u3002`
+                  }
+                ]
+              };
+            }
+            const planKind = inferFolderKind(plan.seasonNumber, cleanFolderPath, plan.folderKind);
+            const planItems = [];
+            const seenPlanUrls = /* @__PURE__ */ new Set();
+            const pushPlanItem = (item) => {
+              const key = normalizeUrlForDedup(item.url);
+              if (seenPlanUrls.has(key)) return;
+              seenPlanUrls.add(key);
+              planItems.push(item);
+            };
+            if (plan.candidateIndices && plan.candidateIndices.length > 0) {
+              if (!lastSearchResult || lastSearchResult.candidates.length === 0) {
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: "\u5F53\u524D\u4F1A\u8BDD\u6CA1\u6709\u53EF\u7528\u7684\u6700\u8FD1\u68C0\u7D22\u7F13\u5B58\uFF0C\u8BF7\u91CD\u65B0\u8C03\u7528 search_media_resources \u6216\u5728 seasonPlans.items \u4E2D\u76F4\u63A5\u4F20\u5165\u94FE\u63A5\u3002"
+                    }
+                  ]
+                };
+              }
+              for (const idx of plan.candidateIndices) {
+                const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+                if (!cand) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `\u672A\u5728\u6700\u8FD1\u68C0\u7D22\u7ED3\u679C\u4E2D\u627E\u5230\u5019\u9009\u7F16\u53F7 #${idx}\u3002` }]
+                  };
+                }
+                if (cand.riskLevel === "high") {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: `\u5019\u9009 #${idx} \u98CE\u9669\u7B49\u7EA7\u4E3A\u9AD8\uFF0C\u5DF2\u62D2\u7EDD\u6279\u91CF\u8F6C\u5B58\u3002` }]
+                  };
+                }
+                if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: `\u5019\u9009 #${idx} \u6765\u6E90\u4E3A ${cand.sourceType}\uFF0C\u4E0D\u652F\u6301\u8F6C\u5B58\u5230 115 \u76EE\u5F55\u3002`
+                      }
+                    ]
+                  };
+                }
+                pushPlanItem({
+                  candidateIndex: cand.index,
+                  label: cand.title,
+                  url: cand.url,
+                  extractCode: cand.extractCode,
+                  fileNames: cand.fileNames
+                });
+              }
+            }
+            if (plan.items && plan.items.length > 0) {
+              for (const item of plan.items) {
+                const check2 = buildItemRiskError(item);
+                if ("error" in check2) {
+                  return {
+                    isError: true,
+                    content: [{ type: "text", text: check2.error }]
+                  };
+                }
+                pushPlanItem(check2.resolved);
+              }
+            }
+            if (planItems.length === 0) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans \u76EE\u6807\u76EE\u5F55 ${formatInlineCode(cleanFolderPath, 160)} \u672A\u63D0\u4F9B\u4EFB\u4F55 candidateIndices \u6216 items\u3002`
+                  }
+                ]
+              };
+            }
+            if (planItems.length > 20) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `seasonPlans \u76EE\u6807\u76EE\u5F55 ${formatInlineCode(cleanFolderPath, 160)} \u53BB\u91CD\u540E\u5305\u542B ${planItems.length} \u6761\u94FE\u63A5\uFF0C\u8D85\u8FC7\u5355\u6B21\u4E0A\u9650 20 \u6761\uFF0C\u8BF7\u62C6\u5206\u4E3A\u591A\u6B21\u8C03\u7528\u3002`
+                  }
+                ]
+              };
+            }
+            if (plan.existingTargetCid) {
+              const cidOwner = seriesFolderStore.findByTargetCid(plan.existingTargetCid);
+              const relPlanPath = rootLabelClean && rootLabelClean !== "/" && cleanFolderPath.startsWith(`${rootLabelClean}/`) ? cleanFolderPath.slice(rootLabelClean.length) : cleanFolderPath;
+              const relSegsPlan = relPlanPath.split("/").map((s) => s.trim()).filter(Boolean);
+              const planSeriesSegment = relSegsPlan.length >= 2 && isTrailingLeafSegment(relSegsPlan[relSegsPlan.length - 1]) ? relSegsPlan[relSegsPlan.length - 2] : relSegsPlan[relSegsPlan.length - 1] ?? "";
+              const planSeriesTitle = metaForPlan?.title ?? lastSearchResult?.intent.cleanedTitle ?? planSeriesSegment;
+              const planSeriesAliases = [
+                ...metaForPlan?.originalTitle ? [metaForPlan.originalTitle] : [],
+                ...metaForPlan?.aliases ?? [],
+                ...lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : []
+              ];
+              if (cidOwner && !cidMatchesJob(cidOwner, plan.seasonNumber, planKind, {
+                externalId: metaForPlan?.externalId,
+                seriesTitle: planSeriesTitle,
+                aliases: planSeriesAliases
+              })) {
+                const ownerLabel = formatJobSeasonLabel(
+                  cidOwner.seasonNumber,
+                  inferFolderKind(
+                    cidOwner.seasonNumber,
+                    cidOwner.relativeFolderPath ?? cidOwner.folderPath,
+                    cidOwner.folderKind
+                  )
+                );
+                const targetLabel = formatJobSeasonLabel(plan.seasonNumber, planKind);
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `\u6307\u5B9A\u7684 existingTargetCid (${formatInlineCode(plan.existingTargetCid, 32)}) \u5DF2\u7ED1\u5B9A\u5230 ${cidOwner.seriesTitle} / ${ownerLabel} \u76EE\u5F55 ${formatInlineCode(cidOwner.folderPath, 160)}\uFF0C\u4E0E\u76EE\u6807 ${planSeriesTitle} / ${targetLabel} \u4E0D\u5339\u914D\uFF0C\u5DF2\u963B\u6B62\u8DE8\u5267/\u8DE8\u5B63\u8BEF\u5B58\u3002`
+                    }
+                  ]
+                };
+              }
+            }
+            jobs.push({
+              seasonNumber: plan.seasonNumber,
+              folderKind: planKind,
+              folderPath: cleanFolderPath,
+              targetCidOverride: plan.existingTargetCid?.trim(),
+              episodeFrom: plan.episodeFrom ?? args.episodeFrom,
+              episodeTo: plan.episodeTo ?? args.episodeTo,
+              items: planItems
+            });
+          }
+        } else if (args.items && args.items.length > 0) {
+          const resolvedItems = [];
+          for (const item of args.items) {
+            const check2 = buildItemRiskError(item);
+            if ("error" in check2) {
+              return {
+                isError: true,
+                content: [{ type: "text", text: check2.error }]
+              };
+            }
+            resolvedItems.push(check2.resolved);
+          }
+          jobs.push(...partitionItemsIntoJobs(resolvedItems, explicitTargetFolderPath));
+        } else if (requestedPackIds.length > 0) {
+          const isSinglePack = requestedPackIds.length === 1;
+          for (const pid of requestedPackIds) {
+            const pack = lastSearchResult?.seasonGroups?.find((g) => g.packId === pid);
+            if (!pack || !lastSearchResult) {
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `\u672A\u5728\u6700\u8FD1\u68C0\u7D22\u7ED3\u679C\u4E2D\u627E\u5230\u6253\u5305\u65B9\u6848 \`${pid}\`\uFF08\u53EF\u80FD\u5DF2\u91CD\u542F\u6216\u672A\u68C0\u7D22\uFF09\u3002\u8BF7\u91CD\u65B0\u8C03\u7528 search_media_resources \u6216\u76F4\u63A5\u4F20\u5165 items\u3002`
+                  }
+                ]
+              };
+            }
+            const packItems = [];
+            for (const idx of pack.candidateIndices) {
+              const cand = lastSearchResult.candidates.find((c) => c.index === idx);
+              if (!cand) continue;
+              if (cand.riskLevel === "high") {
+                return {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: `\u6253\u5305\u65B9\u6848 \`${pid}\` \u4E2D\u7684\u5019\u9009 #${idx} \u88AB\u6807\u8BB0\u4E3A\u9AD8\u98CE\u9669\uFF0C\u5DF2\u963B\u6B62\u81EA\u52A8\u6279\u91CF\u8F6C\u5B58\u3002`
+                    }
+                  ]
+                };
+              }
+              packItems.push({
+                candidateIndex: cand.index,
+                label: cand.title,
+                url: cand.url,
+                extractCode: cand.extractCode,
+                fileNames: cand.fileNames
+              });
+            }
+            if (packItems.length === 0) continue;
+            const overridesDifferentSeason = isSinglePack && explicitFolderSeason !== void 0 && explicitFolderSeason !== pack.seasonNumber;
+            const jobSeason = overridesDifferentSeason ? explicitFolderSeason : pack.seasonNumber;
+            const jobFolderPath = isSinglePack && explicitTargetFolderPath ? explicitTargetFolderPath : pack.recommendedFolderPath;
+            const jobKind = inferFolderKind(jobSeason, jobFolderPath);
+            let jobCidOverride;
+            if (isSinglePack) {
+              if (explicitCidOverride) {
+                const cidOwner = seriesFolderStore.findByTargetCid(explicitCidOverride);
+                if (cidOwner && !cidMatchesJob(cidOwner, jobSeason, jobKind)) {
+                  const ownerLabel = formatJobSeasonLabel(
+                    cidOwner.seasonNumber,
+                    inferFolderKind(
+                      cidOwner.seasonNumber,
+                      cidOwner.relativeFolderPath ?? cidOwner.folderPath,
+                      cidOwner.folderKind
+                    )
+                  );
+                  const targetLabel = formatJobSeasonLabel(jobSeason, jobKind);
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: `\u6307\u5B9A\u7684 existingTargetCid (${formatInlineCode(explicitCidOverride, 32)}) \u5DF2\u7ED1\u5B9A\u5230 ${ownerLabel} \u76EE\u5F55 ${formatInlineCode(cidOwner.folderPath, 160)}\uFF0C\u4E0E\u76EE\u6807 ${targetLabel} \u4E0D\u5339\u914D\uFF0C\u5DF2\u963B\u6B62\u8DE8\u5B63\u8BEF\u5B58\u3002`
+                      }
+                    ]
+                  };
+                }
+                jobCidOverride = explicitCidOverride;
+              } else {
+                jobCidOverride = overridesDifferentSeason ? void 0 : pack.existingTargetCid;
+              }
+            } else {
+              jobCidOverride = pack.existingTargetCid;
+            }
+            jobs.push({
+              seasonNumber: jobSeason,
+              folderKind: jobKind,
+              folderPath: jobFolderPath,
+              targetCidOverride: jobCidOverride,
+              episodeFrom: args.episodeFrom ?? pack.episodeFrom,
+              episodeTo: args.episodeTo ?? pack.episodeTo,
+              items: packItems
             });
           }
         } else if (args.candidateIndices && args.candidateIndices.length > 0) {
@@ -31321,6 +31988,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
               ]
             };
           }
+          const resolvedItems = [];
           for (const idx of args.candidateIndices) {
             const cand = lastSearchResult.candidates.find((c) => c.index === idx);
             if (!cand) {
@@ -31332,9 +32000,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             if (cand.riskLevel === "high") {
               return {
                 isError: true,
-                content: [
-                  { type: "text", text: `\u5019\u9009 #${idx} \u98CE\u9669\u7B49\u7EA7\u4E3A\u9AD8\uFF0C\u5DF2\u62D2\u7EDD\u6279\u91CF\u8F6C\u5B58\u3002` }
-                ]
+                content: [{ type: "text", text: `\u5019\u9009 #${idx} \u98CE\u9669\u7B49\u7EA7\u4E3A\u9AD8\uFF0C\u5DF2\u62D2\u7EDD\u6279\u91CF\u8F6C\u5B58\u3002` }]
               };
             }
             if (cand.sourceType !== "pan115" && cand.recommendedChannel !== "115") {
@@ -31352,28 +32018,43 @@ ${JSON.stringify(fallbackPayload, null, 2)}
               candidateIndex: cand.index,
               label: cand.title,
               url: cand.url,
-              extractCode: cand.extractCode
+              extractCode: cand.extractCode,
+              fileNames: cand.fileNames
             });
           }
-          if (!targetFolderPath) {
-            const rawTitle = lastSearchResult.metadata?.title ?? lastSearchResult.intent.cleanedTitle;
-            targetFolderPath = `/${sanitizeFolderSegment(rawTitle || "StarfireSeries", "StarfireSeries")}`;
-          }
+          jobs.push(...partitionItemsIntoJobs(resolvedItems, explicitTargetFolderPath));
         }
-        if (resolvedItems.length === 0 || !targetFolderPath) {
+        if (jobs.length === 0) {
           return {
             isError: true,
             content: [
               {
                 type: "text",
-                text: "\u8BF7\u63D0\u4F9B packId\uFF08\u4F8B\u5982 'season-01'\uFF09\u3001candidateIndices \u6216\u663E\u5F0F items\u3002"
+                text: "\u8BF7\u63D0\u4F9B packId\uFF08\u4F8B\u5982 'season-01'\uFF09\u3001packIds\uFF08\u4F8B\u5982 ['season-01','season-02']\uFF09\u3001candidateIndices \u6216\u663E\u5F0F items\u3002"
               }
             ]
           };
         }
         const activeCfg = getActiveConfig();
         const meta = lastSearchResult?.metadata;
-        const seriesTitleForMemory = meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? targetFolderPath.split("/").filter(Boolean)[0] ?? "";
+        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
+        const cleanRoot = effectiveBaseCid === activeCfg.pan115DefaultCid && activeCfg.pan115DefaultCid !== "0" && activeCfg.pan115DefaultFolderLabel ? `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}` : "";
+        const stripRootPrefix = (rawPath) => {
+          if (cleanRoot && cleanRoot !== "/") {
+            const cleanTarget = `/${rawPath.trim().replace(/^\/+|\/+$/g, "")}`;
+            if (cleanTarget.startsWith(`${cleanRoot}/`)) {
+              return cleanTarget.slice(cleanRoot.length);
+            }
+          }
+          return rawPath;
+        };
+        const normalizedJobs = jobs.map((job) => ({
+          ...job,
+          relativeFolderPath: stripRootPrefix(job.folderPath)
+        }));
+        const firstRelSegments = normalizedJobs[0].relativeFolderPath.split("/").map((s) => s.trim()).filter(Boolean);
+        const firstSeriesSegment = firstRelSegments.length >= 2 && isTrailingLeafSegment(firstRelSegments[firstRelSegments.length - 1]) ? firstRelSegments[firstRelSegments.length - 2] : firstRelSegments[firstRelSegments.length - 1] ?? "";
+        const seriesTitleForMemory = meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? firstSeriesSegment;
         const seriesAliases = Array.from(
           new Set(
             [
@@ -31383,85 +32064,184 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             ].filter(Boolean)
           )
         );
-        const matchedRemembered = seriesTitleForMemory ? seriesFolderStore.find({
-          externalId: meta?.externalId,
-          seriesTitle: seriesTitleForMemory,
-          aliases: seriesAliases,
-          seasonNumber: matchedSeasonNumber
-        }) : void 0;
-        if (!targetCidOverride && matchedRemembered) {
-          targetCidOverride = matchedRemembered.targetCid;
-        }
-        const setupPrompt = await maybeRequire115DefaultFolderSetup(
-          Boolean(args.baseCid?.trim() || targetCidOverride),
-          args.remoteAccess
-        );
-        if (setupPrompt) return setupPrompt;
-        const effectiveBaseCid = args.baseCid ?? activeCfg.pan115DefaultCid;
-        let relativeFolderPath = targetFolderPath;
-        if (effectiveBaseCid === activeCfg.pan115DefaultCid && activeCfg.pan115DefaultCid !== "0" && activeCfg.pan115DefaultFolderLabel) {
-          const cleanRoot = `/${activeCfg.pan115DefaultFolderLabel.trim().replace(/^\/+|\/+$/g, "")}`;
-          const cleanTarget = `/${targetFolderPath.trim().replace(/^\/+|\/+$/g, "")}`;
-          if (cleanRoot !== "/" && cleanTarget.startsWith(`${cleanRoot}/`)) {
-            relativeFolderPath = cleanTarget.slice(cleanRoot.length);
-          }
-        }
-        const result = await pan115Adapter.saveSeasonPack({
-          folderPath: relativeFolderPath,
-          baseCid: effectiveBaseCid,
-          targetCidOverride,
-          segmentAliases: [seriesAliases, []],
-          episodeFrom: effectiveEpisodeFrom,
-          episodeTo: effectiveEpisodeTo,
-          items: resolvedItems,
-          confirmedManualReview: args.confirmedManualReview
-        });
-        const safeResult = redactUnknown(result);
-        if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
-          const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
-          return build115AuthResponse(safeResult, qrResult);
-        }
-        if (safeResult.staleCidForgotten) {
-          seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
-        }
-        if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
-          const savedEpisodes = /* @__PURE__ */ new Set();
-          for (const item of safeResult.itemResults) {
-            if (!item.ok) continue;
-            const textSources = [item.label ?? "", ...item.itemNames ?? []];
-            for (const txt of textSources) {
-              if (!txt) continue;
-              const parsedEps = parseSeriesInfo(txt).episodes;
-              for (const ep of parsedEps) {
-                if (effectiveEpisodeFrom === void 0 && effectiveEpisodeTo === void 0 || isEpisodeInTargetRange(ep, effectiveEpisodeFrom, effectiveEpisodeTo)) {
-                  savedEpisodes.add(ep);
-                }
-              }
-            }
-          }
-          const persistedRelPath = safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath ? matchedRemembered.relativeFolderPath : safeResult.folderPath;
-          const persistedDisplayPath = safeResult.reusedExistingCid && matchedRemembered?.folderPath ? matchedRemembered.folderPath : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
-          seriesFolderStore.remember({
+        const jobLookups = normalizedJobs.map((job) => {
+          const matchedRemembered = seriesTitleForMemory ? seriesFolderStore.find({
             externalId: meta?.externalId,
             seriesTitle: seriesTitleForMemory,
             aliases: seriesAliases,
-            seasonNumber: matchedSeasonNumber,
+            seasonNumber: job.seasonNumber,
+            folderKind: job.folderKind
+          }) : void 0;
+          let effectiveCidOverride = job.targetCidOverride;
+          if (!effectiveCidOverride && matchedRemembered) {
+            const rememberedSeason = extractSeasonNumberFromFolderPath(
+              matchedRemembered.relativeFolderPath || matchedRemembered.folderPath
+            );
+            const seasonMatches = job.seasonNumber === 0 || rememberedSeason === void 0 || rememberedSeason === job.seasonNumber;
+            if (seasonMatches) {
+              effectiveCidOverride = matchedRemembered.targetCid;
+            }
+          }
+          return { job, matchedRemembered, effectiveCidOverride };
+        });
+        const allJobsHaveCid = jobLookups.every((j) => Boolean(args.baseCid?.trim() || j.effectiveCidOverride));
+        const setupPrompt = await maybeRequire115DefaultFolderSetup(allJobsHaveCid, args.remoteAccess);
+        if (setupPrompt) return setupPrompt;
+        const executedResults = [];
+        for (let jobIdx = 0; jobIdx < jobLookups.length; jobIdx += 1) {
+          const { job, matchedRemembered, effectiveCidOverride } = jobLookups[jobIdx];
+          const relSegs = job.relativeFolderPath.split("/").map((s) => s.trim()).filter(Boolean);
+          const seriesSegIdx = relSegs.length >= 2 && isTrailingLeafSegment(relSegs[relSegs.length - 1]) ? relSegs.length - 2 : relSegs.length - 1;
+          const alignedSegmentAliases = relSegs.map(
+            (_s, idx) => idx === seriesSegIdx ? seriesAliases : []
+          );
+          const result = await pan115Adapter.saveSeasonPack({
+            folderPath: job.relativeFolderPath,
             baseCid: effectiveBaseCid,
-            targetCid: safeResult.targetCid,
-            folderPath: persistedDisplayPath,
-            relativeFolderPath: persistedRelPath,
-            transferredEpisodes: Array.from(savedEpisodes)
+            targetCidOverride: effectiveCidOverride,
+            segmentAliases: alignedSegmentAliases,
+            episodeFrom: job.episodeFrom,
+            episodeTo: job.episodeTo,
+            items: job.items.map((it) => ({
+              candidateIndex: it.candidateIndex,
+              label: it.label,
+              url: it.url,
+              extractCode: it.extractCode
+            })),
+            confirmedManualReview: args.confirmedManualReview
+          });
+          const safeResult = redactUnknown(result);
+          if (safeResult.staleCidForgotten) {
+            seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
+          }
+          if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+            const savedEpisodes = /* @__PURE__ */ new Set();
+            for (const item of safeResult.itemResults) {
+              if (!item.ok) continue;
+              const textSources = [item.label ?? "", ...item.itemNames ?? []];
+              for (const txt of textSources) {
+                if (!txt) continue;
+                const parsedEps = parseSeriesInfo(txt).episodes;
+                for (const ep of parsedEps) {
+                  if (job.episodeFrom === void 0 && job.episodeTo === void 0 || isEpisodeInTargetRange(ep, job.episodeFrom, job.episodeTo)) {
+                    savedEpisodes.add(ep);
+                  }
+                }
+              }
+            }
+            const persistedRelPath = safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath ? matchedRemembered.relativeFolderPath : safeResult.folderPath;
+            const persistedDisplayPath = safeResult.reusedExistingCid && matchedRemembered?.folderPath ? matchedRemembered.folderPath : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+            seriesFolderStore.remember({
+              externalId: meta?.externalId,
+              seriesTitle: seriesTitleForMemory,
+              aliases: seriesAliases,
+              seasonNumber: job.seasonNumber,
+              folderKind: job.folderKind,
+              baseCid: effectiveBaseCid,
+              targetCid: safeResult.targetCid,
+              folderPath: persistedDisplayPath,
+              relativeFolderPath: persistedRelPath,
+              transferredEpisodes: Array.from(savedEpisodes)
+            });
+          }
+          if (!safeResult.ok && is115AuthFailureCode(safeResult.errorCode)) {
+            const qrResult = await maybeAutoStart115QrLogin(args.remoteAccess);
+            const completedSeasons = executedResults.map((er) => ({
+              seasonNumber: er.seasonNumber,
+              folderKind: er.folderKind,
+              seasonLabel: er.seasonLabel,
+              folderPath: buildDisplayFolderPath(er.result.folderPath, activeCfg.pan115DefaultFolderLabel),
+              succeededCount: er.result.succeededCount
+            }));
+            const pendingSeasons = jobLookups.slice(jobIdx).map((j) => ({
+              seasonNumber: j.job.seasonNumber,
+              folderKind: j.job.folderKind,
+              seasonLabel: formatJobSeasonLabel(j.job.seasonNumber, j.job.folderKind),
+              folderPath: buildDisplayFolderPath(j.job.relativeFolderPath, activeCfg.pan115DefaultFolderLabel)
+            }));
+            const authResp = build115AuthResponse(
+              {
+                ...safeResult,
+                completedSeasons,
+                pendingSeasons
+              },
+              qrResult
+            );
+            if (completedSeasons.length > 0 && authResp.content[0]) {
+              const summaryNote = `
+
+> **\u5DF2\u5B8C\u6210\u5B63\u522B**\uFF1A${completedSeasons.map((c) => `${c.seasonLabel} (${formatInlineCode(c.folderPath, 160)}, ${c.succeededCount} \u9879)`).join("\u3001")}\u3002\u626B\u7801\u540E\u53EA\u9700\u8865\u5B58\u5269\u4F59\u5B63\u522B\uFF1A${pendingSeasons.map((p) => p.seasonLabel).join("\u3001")}\u3002
+`;
+              authResp.content[0].text = redactString(`${authResp.content[0].text}${summaryNote}`);
+            }
+            return authResp;
+          }
+          executedResults.push({
+            seasonNumber: job.seasonNumber,
+            folderKind: job.folderKind,
+            seasonLabel: formatJobSeasonLabel(job.seasonNumber, job.folderKind),
+            result: safeResult
           });
         }
+        if (executedResults.length === 1) {
+          const single = executedResults[0].result;
+          return {
+            isError: !single.ok,
+            content: [
+              {
+                type: "text",
+                text: redactString(JSON.stringify(single, null, 2))
+              }
+            ],
+            structuredContent: single
+          };
+        }
+        const countSkipped = (r) => r.itemResults.reduce((acc, it) => acc + (it.skippedCount ?? (it.skippedNoMatch ? 1 : 0)), 0);
+        const totalSucceeded = executedResults.reduce((s, r) => s + r.result.succeededCount, 0);
+        const totalFailed = executedResults.reduce((s, r) => s + r.result.failedCount, 0);
+        const totalSkipped = executedResults.reduce((s, r) => s + countSkipped(r.result), 0);
+        const allOk = executedResults.every((r) => r.result.ok);
+        const multiPayload = {
+          ok: allOk,
+          multiSeason: true,
+          succeededCount: totalSucceeded,
+          failedCount: totalFailed,
+          skippedCount: totalSkipped,
+          seasonResults: executedResults.map((r) => ({
+            seasonNumber: r.seasonNumber,
+            folderKind: r.folderKind,
+            seasonLabel: r.seasonLabel,
+            ok: r.result.ok,
+            targetCid: r.result.targetCid,
+            folderPath: buildDisplayFolderPath(r.result.folderPath, activeCfg.pan115DefaultFolderLabel),
+            relativeFolderPath: r.result.folderPath,
+            reusedExistingCid: r.result.reusedExistingCid,
+            succeededCount: r.result.succeededCount,
+            failedCount: r.result.failedCount,
+            skippedCount: countSkipped(r.result),
+            message: r.result.message
+          }))
+        };
+        const mdLines = [
+          `### \u{1F4FA} \u591A\u5B63\u5206\u76EE\u5F55\u8F6C\u5B58\u7ED3\u679C\uFF08\u6210\u529F ${totalSucceeded} \xB7 \u5931\u8D25 ${totalFailed}${totalSkipped > 0 ? ` \xB7 \u8DF3\u8FC7 ${totalSkipped}` : ""}\uFF09`,
+          "",
+          "| \u5B63\u522B | \u76EE\u6807 115 \u76EE\u5F55 | `cid` | \u6210\u529F / \u5931\u8D25 | \u72B6\u6001 |",
+          "| :--- | :--- | :---: | :---: | :--- |",
+          ...multiPayload.seasonResults.map((sr) => {
+            const safePath = sr.folderPath.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            const safeLabel = sr.seasonLabel.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            const safeCid = (sr.targetCid || "-").replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ");
+            return `| ${safeLabel} | \`${safePath}\`${sr.reusedExistingCid ? " (\u7EED\u4F20)" : ""} | \`${safeCid}\` | ${sr.succeededCount} / ${sr.failedCount} | ${sr.ok ? "\u2705 \u6210\u529F" : "\u26A0\uFE0F \u5F02\u5E38"} |`;
+          }),
+          "",
+          "```json",
+          JSON.stringify(multiPayload, null, 2),
+          "```"
+        ];
         return {
-          isError: !safeResult.ok,
-          content: [
-            {
-              type: "text",
-              text: redactString(JSON.stringify(safeResult, null, 2))
-            }
-          ],
-          structuredContent: safeResult
+          isError: !allOk,
+          content: [{ type: "text", text: redactString(mdLines.join("\n")) }],
+          structuredContent: multiPayload
         };
       } catch (err) {
         return {

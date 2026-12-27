@@ -1966,7 +1966,7 @@ export class Pan115OfflineAdapter {
     for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
       const seg = segments[segIdx]!;
       const segAliases = options?.segmentAliases?.[segIdx] ?? [];
-      const allowPrefixVariant = segIdx === 0;
+      const allowPrefixVariant = segAliases.length > 0 || (segments.length <= 2 && segIdx === 0);
 
       const listed = await this.listSubfolders(currentCid, cookie);
       if (!listed.ok) {

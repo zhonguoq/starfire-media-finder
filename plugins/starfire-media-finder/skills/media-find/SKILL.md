@@ -20,8 +20,14 @@ Do **not** invoke any `media-finder` MCP tool if the user is asking about code, 
 
 ## Step-by-Step Procedure
 
-1. **Normalize & Search (Read-Only)**:
-   - Call `search_media_resources` with the user's natural-language query (plus optional `mediaType`, `year`, `season`, `preferredResolution`, or `sourceFilter`).
+1. **Semantic Intent Parsing & Multi-Season Concurrent Recall (Read-Only)**:
+   - Before calling `search_media_resources`, **YOU (the Main Agent)** parse the user's natural-language request semantically and extract structured parameters:
+     - `canonicalTitle` (official Chinese/English title), `aliases` (short names, original title, romaji)
+     - `mediaType`, `year`, `season` (single season), OR `seasonFrom`/`seasonTo` (multi-season range), `episodeFrom`/`episodeTo` (incremental catch-up), `preferredResolution`
+     - **`searchKeywords` (2–5 keywords for multi-season / multi-alias concurrent recall)**: e.g., for `"我想看Re:从零开始的异世界生活 第一季到第四季"`, pass `["Re:从零开始的异世界生活 第一季", "Re:从零开始的异世界生活 第二季", "Re:从零开始的异世界生活 第三季", "Re:从零开始的异世界生活 第四季", "Re:从零开始的异世界生活 OVA"]`. Single-movie queries may pass 1–2 aliases.
+   - Call `search_media_resources` with those structured params. After results return, **carefully inspect every candidate's `title`, top-level `fileNames` preview, `inferredSeasons`, `seasonConfidence`, and `rememberedFolders`** before proposing directory routing:
+     - Do **not** blindly trust regex grouping when `seasonConfidence` is `"inferred_default"` or `"ambiguous"`; verify actual subtitle/season wording inside `title` and `fileNames` (e.g., anime subtitle-only seasons like `"冰结之绊"`, `"王选篇"`, `"袭击篇"` or `"第二期"`).
+     - Default directory convention for OVA / SP / OAD / 剧场版 / 番外 / 总集篇 is **`/<剧名>/Specials`** (`seasonNumber: 0`, `folderKind: "specials"`), matching Plex / Emby / Jellyfin / Infuse.
    - If the title is ambiguous or the user only wants metadata/aliases first, call `resolve_media_metadata`.
    - Never fabricate links, extract codes, or magnet hashes; present only tool-returned candidates.
 
@@ -40,7 +46,11 @@ Do **not** invoke any `media-finder` MCP tool if the user is asking about code, 
    - **Incremental Follow-Up Episodes**: When the user asks for newly aired episodes (e.g., `"第2集之后"`, `"从第3集开始"`, `"3-8集"`), pass `episodeFrom`/`episodeTo` (also parsed automatically from `query`) to `search_media_resources`. If `seasonGroups` shows `reusingExistingFolder: true`, highlight in the `ask_question` button label that files will resume directly into the existing 115 folder without creating duplicates, and forward `packId` (plus `episodeFrom`/`episodeTo` if overridden) to `save_115_season_pack`.
    - **One-Time 115 Default Root Folder Setup**: If any 115 transfer tool returns `code: "NEEDS_DEFAULT_FOLDER_SETUP"` (first transfer ever before a default root is saved), immediately invoke `ask_question` (single-select) presenting the returned `rootFolders` (`name` + `cid`), plus `"新建专属目录（追剧/影视）"` and `"使用 115 网盘根目录 (cid=0)"`. After the user picks once, call `set_115_default_folder` to save permanently, then **immediately re-run the original transfer** so the user never has to ask twice. Never re-ask on subsequent transfers unless the user explicitly asks to change the default folder (e.g., `"修改 115 默认存储目录"`, using `list_115_folders` + `set_115_default_folder`).
    - When the user taps one or more `ask_question` buttons (or replies concisely like `"转存 1 到 115"` or `"整季转存第 1 季"`), invoke the matching write tool directly:
-     - **Season Pack Same-Folder Transfer (TV/Anime)**: Call `save_115_season_pack` with `{ packId: "season-01" }` (or explicit `items` + `folderPath` + `existingTargetCid`/`episodeFrom` if restarted) so all links for that season are saved into the exact same 115 directory (e.g., `<defaultRoot>/剧名/Season 01`).
+     - **Season Pack & Explicit `seasonPlans` Same-Folder Transfer (TV/Anime/Specials — Preferred)**: Prefer calling `save_115_season_pack` with explicit **`seasonPlans`** whenever routing multi-season shows, subtitle-only seasons, OVA/SP/剧场版, or ambiguous candidates so the verified directory plan is executed verbatim:
+       - Example: `{ seasonPlans: [{ seasonNumber: 1, folderKind: "season", folderPath: "/Re：从零开始的异世界生活/Season 01", candidateIndices: [1] }, { seasonNumber: 3, folderKind: "season", folderPath: "/Re：从零开始的异世界生活/Season 03", candidateIndices: [4] }, { seasonNumber: 0, folderKind: "specials", folderPath: "/Re：从零开始的异世界生活/Specials", candidateIndices: [5] }] }`.
+       - Reuse `existingTargetCid` from `rememberedFolders` **only** for the exact matching `seasonNumber` + `folderKind` (never pass Season 01's CID for Season 2/3/4 or Specials).
+       - For straightforward regex-verified packs, `{ packId: "season-01" }` or `{ packIds: ["season-01", "season-02", "season-04"] }` also remain supported.
+       - Never pass multiple different seasons under a single `Season 01` `folderPath` or `existingTargetCid`.
      - **115 Share Link Transfer**: For single `pan115` share candidates, call `save_115_share_link({ candidateIndex, episodeFrom, episodeTo })`.
      - **115 Offline Download**: For `magnet` / `ed2k` / direct URLs, call `add_115_offline_task({ candidateIndex, confirmedManualReview: true })` only after user selection and risk display. Use `list_115_offline_tasks` to inspect progress. If `40140116` is returned, display the returned QR login URL + `115.com/?mode=device_manage` guidance and remind the user of the 2-Refresh-Token limit.
      - **Baidu Netdisk Transfer**: Call `transfer_to_baidu({ candidateIndex })` only after explicit user selection. On captcha/risk control degradation, display the copyable fallback card immediately without retrying.

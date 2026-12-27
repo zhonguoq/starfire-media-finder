@@ -1,4 +1,4 @@
-import type { MediaType, ResourceCandidate } from "../types.js";
+import type { MediaType, ResourceCandidate, SeasonConfidence } from "../types.js";
 
 export interface ParsedSeriesInfo {
   seasons: number[];
@@ -123,6 +123,80 @@ export function formatEpisodeRanges(episodes: ReadonlyArray<number>): string {
 }
 
 const VIDEO_EXT_RE = /\.(?:mkv|mp4|avi|mov|ts|m2ts|wmv|flv|webm|rmvb|iso)$/i;
+const FOLDER_SERIES_SIGNAL_RE =
+  /\bS\d{1,2}\b|\bSeason\s*\d{1,2}\b|\b\d{1,2}(?:st|nd|rd|th)\s*Season\b|第\s*[一二三四五六七八九十两\d]{1,3}\s*[季集话話]|第\s*[一二三四五六1-6]\s*期|全\s*[一二三四五六七八九十两\d]{1,3}\s*[季集话話期]|\bS\d{1,2}E[Pp]?\d{1,3}\b|(?:^|[\s【[［（(._-])[1-6]\s*期(?=$|[\s】\]］）)._+-])|\d{1,3}\s*[-~至到]\s*\d{1,3}\s*(?:TV|OVA|OAD)?(?:[集话話]|全集|完结)/i;
+
+export const SEASON_SEGMENT_RE =
+  /^(?:Season\s*0?(\d{1,2})|S0?(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s*Season|第\s*([一二三四五六七八九十两\d]{1,3})\s*季|第\s*([一二三四五六1-6])\s*期|([1-6])\s*期)$/i;
+
+export const SPECIALS_SEGMENT_RE =
+  /^(?:Specials|Season\s*00?|OVA|OAD|SP|番外|剧场版)$/i;
+
+const SPECIALS_HINT_RE =
+  /\b(?:ova|oad|specials?|sp)\b|剧场版|特典|番外|总集篇/i;
+
+export function isSpecialsHint(text: string): boolean {
+  return SPECIALS_HINT_RE.test(text);
+}
+
+export function classifyCandidateSeasonSignal(
+  candidate: Pick<ResourceCandidate, "title" | "fileNames">,
+  info?: ParsedSeriesInfo
+): { inferredSeasons: number[]; seasonConfidence: SeasonConfidence } {
+  const parsed = info ?? parseSeriesInfo(candidate.title, candidate.fileNames);
+  if (parsed.isMultiSeason) {
+    return { inferredSeasons: parsed.seasons, seasonConfidence: "explicit" };
+  }
+  if (parsed.seasons.length === 1) {
+    return { inferredSeasons: parsed.seasons, seasonConfidence: "explicit" };
+  }
+  const combinedText = [candidate.title, ...(candidate.fileNames ?? [])].join(" ");
+  if (isSpecialsHint(combinedText) && parsed.episodes.length === 0) {
+    return { inferredSeasons: [0], seasonConfidence: "ambiguous" };
+  }
+  if (parsed.episodes.length > 0 || parsed.isFullSeason) {
+    return { inferredSeasons: [], seasonConfidence: "inferred_default" };
+  }
+  return { inferredSeasons: [], seasonConfidence: "ambiguous" };
+}
+
+export function extractSeasonNumberFromFolderPath(folderPath: string): number | undefined {
+  const segments = folderPath
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i]!;
+    const match = seg.match(SEASON_SEGMENT_RE);
+    if (!match) continue;
+    const raw = match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? match[6];
+    if (!raw) continue;
+    const num = parseChineseNumber(raw);
+    if (num && num >= 1 && num <= MAX_SEASON_NUMBER) {
+      return num;
+    }
+  }
+  return undefined;
+}
+
+export function stripTrailingSeasonFolderSegment(
+  folderPath: string,
+  options?: { stripSpecials?: boolean }
+): string {
+  const segments = folderPath
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  while (segments.length > 0) {
+    const tail = segments[segments.length - 1]!;
+    if (SEASON_SEGMENT_RE.test(tail) || (options?.stripSpecials && SPECIALS_SEGMENT_RE.test(tail))) {
+      segments.pop();
+    } else {
+      break;
+    }
+  }
+  return segments.length > 0 ? `/${segments.join("/")}` : "";
+}
 
 function extractSeasonsAndEpisodesFromText(text: string): {
   seasons: Set<number>;
@@ -156,7 +230,7 @@ function extractSeasonsAndEpisodesFromText(text: string): {
     }
   }
   for (const m of masked.matchAll(
-    /第([一二三四五六七八九十两\d]{1,3})\s*[-~至到]\s*第?([一二三四五六七八九十两\d]{1,3})季/g
+    /第\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]?\s*[-~至到]\s*第?\s*([一二三四五六七八九十两\d]{1,3})\s*[季期]/g
   )) {
     const s1 = parseChineseNumber(m[1]!);
     const s2 = parseChineseNumber(m[2]!);
@@ -165,7 +239,7 @@ function extractSeasonsAndEpisodesFromText(text: string): {
       if (s2 > s1) isMultiSeasonPhrase = true;
     }
   }
-  for (const m of masked.matchAll(/全\s*([一二三四五六七八九十两\d]{1,2})\s*季/g)) {
+  for (const m of masked.matchAll(/全\s*([一二三四五六七八九十两\d]{1,3})\s*季/g)) {
     const n = parseChineseNumber(m[1]!);
     if (n && n >= 2 && n <= MAX_SEASON_NUMBER) {
       addRange(seasons, 1, n, MAX_SEASON_NUMBER);
@@ -176,7 +250,7 @@ function extractSeasonsAndEpisodesFromText(text: string): {
       isFullSeasonPhrase = true;
     }
   }
-  // Single season markers: S01, S01E05, Season 2, 第一季
+  // Single season markers: S01, S01E05, Season 2, 2nd Season, 第四季, 第二期, 2期
   for (const m of masked.matchAll(/\bS(\d{1,2})(?=E[Pp]?\d{1,3}\b|\b|[^a-zA-Z0-9])/gi)) {
     const s = Number(m[1]);
     if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
@@ -185,9 +259,21 @@ function extractSeasonsAndEpisodesFromText(text: string): {
     const s = Number(m[1]);
     if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
   }
-  for (const m of masked.matchAll(/第([一二三四五六七八九十两\d]{1,3})季/g)) {
+  for (const m of masked.matchAll(/\b(\d{1,2})(?:st|nd|rd|th)\s*Season\b/gi)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/第\s*([一二三四五六七八九十两\d]{1,3})\s*季/g)) {
     const s = parseChineseNumber(m[1]!);
     if (s && s >= 1 && s <= MAX_SEASON_NUMBER) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/第\s*([一二三四五六1-6])\s*期/g)) {
+    const s = parseChineseNumber(m[1]!);
+    if (s && s >= 1 && s <= 6) seasons.add(s);
+  }
+  for (const m of masked.matchAll(/(?:^|[\s【[［（(._-])([1-6])\s*期(?=$|[\s】\]］）)._+-])/g)) {
+    const s = Number(m[1]);
+    if (s >= 1 && s <= 6) seasons.add(s);
   }
   if (/全季/.test(masked)) {
     isFullSeasonPhrase = true;
@@ -218,7 +304,7 @@ function extractSeasonsAndEpisodesFromText(text: string): {
     isFullSeasonPhrase = true;
   }
 
-  // Explicit episode ranges: E01-E12, S01E01-S01E12, EP13-24, 第01-12集, [01-12集]
+  // Explicit episode ranges: E01-E12, S01E01-S01E12, EP13-24, 第01-12集, [01-12集], [01-19TV全集+SP]
   for (const m of masked.matchAll(
     /\b(?:S\d{1,2})?E[Pp]?(\d{1,3})\s*[-~至到]\s*(?:S\d{1,2})?(?:E[Pp]?)?(\d{1,3})\b/gi
   )) {
@@ -227,7 +313,9 @@ function extractSeasonsAndEpisodesFromText(text: string): {
   for (const m of masked.matchAll(/第\s*(\d{1,3})\s*[-~至到]\s*第?\s*(\d{1,3})\s*[集话話]/g)) {
     addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
   }
-  for (const m of masked.matchAll(/(?:^|[\s【[［（(._-])(\d{1,3})\s*[-~至到]\s*(\d{1,3})\s*[集话話]/g)) {
+  for (const m of masked.matchAll(
+    /(?:^|[\s【[［（(._-])(\d{1,3})\s*[-~至到]\s*(\d{1,3})\s*(?:TV|OVA|OAD)?(?:[集话話]|全集|完结)/gi
+  )) {
     addRange(episodes, Number(m[1]), Number(m[2]), MAX_EPISODE_NUMBER);
   }
 
@@ -264,19 +352,28 @@ export function parseSeriesInfo(
   let isFullSeason = fromTitle.isFullSeasonPhrase;
   let expectedTotalEpisodes = fromTitle.expectedTotalEpisodes;
 
+  let fileFullSeasonPhrase = false;
   if (fileNames && fileNames.length > 0) {
     const fileSeasons = new Set<number>();
     const fileEpisodes = new Set<number>();
     for (const file of fileNames) {
       const trimmed = file.trim();
       if (!trimmed) continue;
-      // Only treat files that look like media files or carry explicit S/E markers
-      if (!VIDEO_EXT_RE.test(trimmed) && !/\bS\d{1,2}E[Pp]?\d{1,3}\b|第\d{1,3}[集话話]/i.test(trimmed)) {
+      // Include both media files AND top-level share folder names carrying season/episode markers
+      if (!VIDEO_EXT_RE.test(trimmed) && !FOLDER_SERIES_SIGNAL_RE.test(trimmed)) {
         continue;
       }
       const parsed = extractSeasonsAndEpisodesFromText(trimmed);
       for (const s of parsed.seasons) fileSeasons.add(s);
       for (const e of parsed.episodes) fileEpisodes.add(e);
+      if (parsed.isMultiSeasonPhrase) isMultiSeason = true;
+      if (parsed.isFullSeasonPhrase) {
+        isFullSeason = true;
+        fileFullSeasonPhrase = true;
+      }
+      if (!expectedTotalEpisodes && parsed.expectedTotalEpisodes) {
+        expectedTotalEpisodes = parsed.expectedTotalEpisodes;
+      }
     }
     for (const s of fileSeasons) seasons.add(s);
     if (fileSeasons.size > 1) isMultiSeason = true;
@@ -296,7 +393,9 @@ export function parseSeriesInfo(
   // "合集"/"完结" masquerade a partial split as a complete season pack.
   // Never downgrade a title-declared complete pack (e.g. "全24集") due to a truncated /share/snap sample.
   const hasStrictFullSeasonMarker =
-    Boolean(fromTitle.expectedTotalEpisodes) || /\bcomplete\b|全集|整季/i.test(title);
+    Boolean(expectedTotalEpisodes) ||
+    /\bcomplete\b|全集|整季/i.test(title) ||
+    (fileFullSeasonPhrase && (fileNames ?? []).some((n) => /\bcomplete\b|全集|整季/i.test(n)));
   if (sortedEpisodes.length > 0 && !hasStrictFullSeasonMarker) {
     isFullSeason = false;
   } else if (
@@ -403,6 +502,8 @@ export interface BuildSeasonPacksParams {
   seriesTitle: string;
   mediaType: MediaType;
   requestedSeason?: number;
+  seasonFrom?: number;
+  seasonTo?: number;
   episodeFrom?: number;
   episodeTo?: number;
   rememberedFolders?: ReadonlyMap<number, RememberedFolderHint>;
@@ -416,6 +517,8 @@ export function buildSeasonPacks(params: BuildSeasonPacksParams): SeasonPackGrou
     seriesTitle,
     mediaType,
     requestedSeason,
+    seasonFrom,
+    seasonTo,
     episodeFrom,
     episodeTo,
     rememberedFolders,
@@ -486,6 +589,11 @@ export function buildSeasonPacks(params: BuildSeasonPacksParams): SeasonPackGrou
     if (requestedSeason !== undefined) {
       if (a === requestedSeason && b !== requestedSeason) return -1;
       if (b === requestedSeason && a !== requestedSeason) return 1;
+    }
+    if (seasonFrom !== undefined && seasonTo !== undefined) {
+      const aIn = a >= seasonFrom && a <= seasonTo;
+      const bIn = b >= seasonFrom && b <= seasonTo;
+      if (aIn !== bIn) return aIn ? -1 : 1;
     }
     return a - b;
   });

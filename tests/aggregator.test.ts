@@ -561,4 +561,325 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     expect(posted.some((m) => (m as { method?: string }).method === "tools/call")).toBe(false);
     expect(toast.textContent).toContain("已失效");
   });
+
+  it("REQ-21: preserves shorter real 115 shareTitle carrying explicit season marker during enrichment", async () => {
+    const aggregator = new SearchAggregator(
+      {
+        resolve: async () => ({
+          intent: {
+            rawQuery: "Re:从零开始的异世界生活 第一季到第四季",
+            cleanedTitle: "Re 从零开始的异世界生活",
+            mediaType: "anime",
+            seasonFrom: 1,
+            seasonTo: 4
+          },
+          primary: {
+            provider: "bangumi",
+            externalId: "bgm:140001",
+            mediaType: "anime",
+            title: "Re：从零开始的异世界生活",
+            originalTitle: "Re:ゼロから始める異世界生活",
+            aliases: ["Re：从零开始的异世界生活"],
+            overview: ""
+          },
+          warnings: []
+        })
+      } as unknown as MetadataService,
+      [
+        {
+          name: "mock-rezero",
+          async search() {
+            return [
+              {
+                provider: "mock-rezero",
+                title: "Re：从零开始的异世界生活 4K REMUX 中英双语 收藏版",
+                url: "https://115.com/s/swrezs4?password=abcd",
+                extractCode: "abcd",
+                sourceType: "pan115"
+              }
+            ];
+          }
+        }
+      ],
+      async () => ({
+        checked: true,
+        alive: true,
+        shareTitle: "Re:零 第四季",
+        fileNames: ["[DBD-Raws][Re: 从零开始的异世界生活 第四季][01-19TV全集+SP]"]
+      })
+    );
+
+    const res = await aggregator.search({ query: "Re:从零开始的异世界生活 第一季到第四季" });
+    expect(res.candidates[0]?.title).toBe("Re:零 第四季");
+    // M4: shorter shareTitle MUST retain resolution & subtitle tags extracted from original title
+    expect(res.candidates[0]?.resolutionTags).toEqual(expect.arrayContaining(["4K", "REMUX"]));
+    expect(res.candidates[0]?.subtitleTags).toEqual(expect.arrayContaining(["双语"]));
+    expect(res.seasonGroups[0]?.packId).toBe("season-04");
+    expect(res.seasonGroups[0]?.recommendedFolderPath).toBe("/Re：从零开始的异世界生活/Season 04");
+  });
+
+  it("REQ-22: runs bounded concurrent multi-keyword recall with dedup, error isolation, confidence tags, and CLI Markdown previews", async () => {
+    const calledKeywords: string[] = [];
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const aggregator = new SearchAggregator(
+      {
+        resolve: async () => ({
+          intent: {
+            rawQuery: "ReZero S1-S4",
+            cleanedTitle: "ReZero",
+            mediaType: "anime"
+          },
+          primary: {
+            provider: "bangumi",
+            externalId: "bgm:140001",
+            mediaType: "anime",
+            title: "Re：从零开始的异世界生活",
+            originalTitle: "Re:ゼロから始める異世界生活",
+            aliases: ["ReZero"],
+            overview: ""
+          },
+          warnings: []
+        })
+      } as unknown as MetadataService,
+      [
+        {
+          name: "mock-multi",
+          async search(kws) {
+            const kw = kws[0] ?? "";
+            calledKeywords.push(kw);
+            inFlight += 1;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            await new Promise((r) => setTimeout(r, 15));
+            inFlight -= 1;
+            if (kw.includes("第三季")) {
+              throw new Error("timeout on kw");
+            }
+            if (kw.includes("第一季")) {
+              return [
+                {
+                  provider: "mock-multi",
+                  title: "Re：从零开始的异世界生活 第一季 1080p",
+                  url: "https://115.com/s/swm1?password=aaaa",
+                  extractCode: "aaaa",
+                  sourceType: "pan115",
+                  fileNames: ["ReZero S01 1080p"]
+                }
+              ];
+            }
+            if (kw.includes("第二季")) {
+              return [
+                {
+                  provider: "mock-multi",
+                  title: "Re：从零开始的异世界生活 圣域篇 1080p",
+                  url: "https://115.com/s/swm2?password=bbbb",
+                  extractCode: "bbbb",
+                  sourceType: "pan115",
+                  fileNames: ["[Group] ReZero 圣域篇 01-25.mkv"]
+                }
+              ];
+            }
+            if (kw.includes("OVA")) {
+              return [
+                {
+                  provider: "mock-multi",
+                  title: "Re：从零开始的异世界生活 冰结之绊 OVA",
+                  url: "https://115.com/s/swmova?password=oooo",
+                  extractCode: "oooo",
+                  sourceType: "pan115",
+                  fileNames: ["Memory Snow OVA.mkv", "Hyouketsu no Kizuna.mkv"]
+                }
+              ];
+            }
+            return [
+              // Duplicate across keywords should be deduplicated
+              {
+                provider: "mock-multi",
+                title: "Re：从零开始的异世界生活 第一季 1080p",
+                url: "https://115.com/s/swm1?password=aaaa",
+                extractCode: "aaaa",
+                sourceType: "pan115"
+              }
+            ];
+          }
+        }
+      ]
+    );
+
+    const res = await aggregator.search(
+      {
+        query: "ReZero 第一季到第四季",
+        canonicalTitle: "Re：从零开始的异世界生活",
+        aliases: ["ReZero"],
+        seasonFrom: 1,
+        seasonTo: 4,
+        searchKeywords: [
+          "ReZero 第一季",
+          "ReZero 第二季",
+          "ReZero 第三季",
+          "ReZero 第一季", // duplicate -> deduped
+          "ReZero OVA",
+          "ReZero 第四季",
+          "ReZero extra overflow" // capped at 5 unique keywords
+        ]
+      },
+      {
+        lookupAllRememberedFolders: () => [
+          {
+            seasonNumber: 1,
+            folderKind: "season",
+            targetCid: "1001",
+            folderPath: "/追剧/ReZero/Season 01",
+            transferredEpisodes: [1, 2]
+          },
+          {
+            seasonNumber: 0,
+            folderKind: "specials",
+            targetCid: "1009",
+            folderPath: "/追剧/ReZero/Specials",
+            transferredEpisodes: []
+          }
+        ]
+      }
+    );
+
+    // Deduped & capped at 5 unique keywords; concurrency bounded <= 4
+    expect(calledKeywords.length).toBe(5);
+    expect(res.searchedKeywords).toEqual([
+      "ReZero 第一季",
+      "ReZero 第二季",
+      "ReZero 第三季",
+      "ReZero OVA",
+      "ReZero 第四季"
+    ]);
+    expect(peakInFlight).toBeGreaterThanOrEqual(2);
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+
+    // Error isolation: 第三季 failure recorded without dropping S1/S2/OVA results
+    expect(res.providerErrors).toEqual([
+      { provider: "mock-multi(ReZero 第三季)", message: "timeout on kw" }
+    ]);
+    expect(res.candidates.length).toBe(3);
+
+    const s1 = res.candidates.find((c) => c.url.includes("swm1"));
+    const arc = res.candidates.find((c) => c.url.includes("swm2"));
+    const ova = res.candidates.find((c) => c.url.includes("swmova"));
+    expect(s1?.seasonConfidence).toBe("explicit");
+    expect(s1?.inferredSeasons).toEqual([1]);
+    expect(arc?.seasonConfidence).toBe("ambiguous");
+    expect(ova?.seasonConfidence).toBe("ambiguous");
+    expect(ova?.inferredSeasons).toEqual([0]);
+
+    expect(res.rememberedFolders?.length).toBe(2);
+
+    const md = formatCliMarkdownResults(res);
+    expect(md).toContain("并发检索词 (5)");
+    expect(md).toContain("115 已有记忆目录");
+    expect(md).toContain("Specials: `/追剧/ReZero/Specials`");
+    expect(md).toContain("目录/文件:");
+    expect(md).toContain("Memory Snow OVA.mkv");
+    expect(md).toContain("季数置信: `ambiguous`");
+  });
+
+  it("REQ-22 (Cycle 13 regressions): escapes Markdown inline-code backticks/newlines, preserves raw query constraints with canonicalTitle, and applies 12 vs 8 enrich cap accurately", async () => {
+    const inspected: string[] = [];
+    const manyItems = Array.from({ length: 14 }, (_, idx) => ({
+      provider: "mock-cap",
+      title: `三体 第${idx + 1}条 4K`,
+      url: `https://115.com/s/swcap${String(idx + 1).padStart(2, "0")}?password=abcd`,
+      extractCode: "abcd",
+      sourceType: "pan115" as const
+    }));
+
+    const aggregator = new SearchAggregator(
+      {
+        resolve: async (q: string) => ({
+          intent: { rawQuery: q, cleanedTitle: q, mediaType: "tv" as const },
+          primary: {
+            provider: "tmdb" as const,
+            externalId: "tmdb:tv:108545",
+            mediaType: "tv" as const,
+            title: "三体",
+            originalTitle: "Three-Body",
+            aliases: ["三体"],
+            overview: ""
+          },
+          warnings: []
+        })
+      } as unknown as MetadataService,
+      [{ name: "mock-cap", async search() { return manyItems; } }],
+      async (url) => {
+        inspected.push(url);
+        return { checked: true, alive: true };
+      }
+    );
+
+    // 1. Duplicate single keyword MUST stay at cap=8 (not trigger 12)
+    inspected.length = 0;
+    const dupRes = await aggregator.search({
+      query: "三体 第2集之后 4K",
+      canonicalTitle: "三体",
+      searchKeywords: ["三体", "三体"]
+    });
+    expect(inspected.length).toBe(8);
+    // M4: raw query constraints (episodeFrom: 3, preferredResolution: "4K") preserved even when canonicalTitle differs from query!
+    expect(dupRes.intent.episodeFrom).toBe(3);
+    expect(dupRes.intent.preferredResolution).toBe("4K");
+
+    // 2. Multi-keyword (distinct > 1) raises enrich cap to 12
+    inspected.length = 0;
+    await aggregator.search({
+      query: "三体",
+      canonicalTitle: "三体",
+      searchKeywords: ["三体 第一季", "三体 第二季"]
+    });
+    expect(inspected.length).toBe(12);
+
+    // 3. M1: CLI Markdown neutralizes backticks & newlines in untrusted fileNames / searchedKeywords / folderPath
+    const md = formatCliMarkdownResults({
+      intent: { rawQuery: "test", cleanedTitle: "test", mediaType: "anime" },
+      metadata: null,
+      metadataWarnings: [],
+      searchedKeywords: ["kw1` [evil](https://x.test) `", "kw2\nline2"],
+      rememberedFolders: [
+        {
+          seasonNumber: 0,
+          folderKind: "specials",
+          targetCid: "123",
+          folderPath: "/剧名/Specials` [bad](https://y.test) `",
+          transferredEpisodes: []
+        }
+      ],
+      candidates: [
+        {
+          id: "abc",
+          index: 1,
+          title: "test",
+          url: "https://115.com/s/sw1",
+          sourceType: "pan115",
+          provider: "p",
+          sizeLabel: "1 GB",
+          fileNames: ["a` [fake](https://evil.example) `\nb"],
+          resolutionTags: [],
+          subtitleTags: [],
+          similarityScore: 1,
+          rankScore: 1,
+          riskLevel: "low",
+          riskReasons: [],
+          requiresManualConfirmation: false,
+          recommendedChannel: "115"
+        }
+      ],
+      seasonGroups: [],
+      totalRawCount: 1,
+      filteredOutCount: 0,
+      providerErrors: [],
+      usedDemoMode: false
+    });
+    expect(md).not.toContain("` [fake]");
+    expect(md).not.toContain("` [evil]");
+    expect(md).not.toContain("` [bad]");
+    expect(md).toContain("a' [fake](https://evil.example) ' b");
+  });
 });

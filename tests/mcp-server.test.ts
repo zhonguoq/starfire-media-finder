@@ -984,4 +984,988 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("REQ-21: routes multi-season Re:Zero shares into distinct Season 01/02/04 folders via packIds, auto-partition, and prevents Season-01 CID hijack", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dataDir = mkdtempSync(join(tmpdir(), "starfire-req21-"));
+    try {
+      const store = new MemorySecretStore({
+        PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+      });
+      const foldersByParent = new Map<string, Array<{ cid: string; name: string }>>([
+        ["900", []]
+      ]);
+      const cidToPath = new Map<string, string>([["900", "/追剧"]]);
+      let nextCid = 1001;
+      const receivedByShare = new Map<string, string>();
+
+      const { server, pan115AuthManager } = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+          dataDir,
+          pan115DefaultCid: "900",
+          pan115RootConfigured: true,
+          pan115DefaultFolderLabel: "/追剧"
+        },
+        providers: [
+          {
+            name: "mock-rezero",
+            async search() {
+              return [
+                {
+                  provider: "mock-rezero",
+                  title: "Re:从零开始的异世界生活 第一季 1080p",
+                  url: "https://115.com/s/swrez01?password=aaaa",
+                  extractCode: "aaaa",
+                  sourceType: "pan115"
+                },
+                {
+                  provider: "mock-rezero",
+                  title: "Re:从零开始的异世界生活 第二期 全集",
+                  url: "https://115.com/s/swrez02?password=bbbb",
+                  extractCode: "bbbb",
+                  sourceType: "pan115"
+                },
+                {
+                  provider: "mock-rezero",
+                  title: "Re:从零开始的异世界生活 收藏合集",
+                  url: "https://115.com/s/swrez04?password=dddd",
+                  extractCode: "dddd",
+                  sourceType: "pan115"
+                }
+              ];
+            }
+          }
+        ],
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("api.bgm.tv")) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: 140001,
+                    type: 2,
+                    name: "Re:ゼロから始める異世界生活",
+                    name_cn: "Re：从零开始的异世界生活",
+                    date: "2016-04-04",
+                    eps: 25
+                  }
+                ]
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          if (url.includes("webapi.115.com/share/snap")) {
+            const parsed = new URL(url);
+            const code = parsed.searchParams.get("share_code") ?? "";
+            const nameMap: Record<string, string> = {
+              swrez01: "Re：从零开始的异世界生活 第一季",
+              swrez02: "Re：从零开始的异世界生活 第二期",
+              swrez04: "[DBD-Raws][Re: 从零开始的异世界生活 第四季][01-19TV全集+SP]"
+            };
+            const folderName = nameMap[code] ?? code;
+            return new Response(
+              JSON.stringify({
+                state: true,
+                data: {
+                  shareinfo: { share_title: folderName },
+                  count: 1,
+                  list: [{ cid: `fid_${code}`, n: folderName, s: 1024 * 1024 }]
+                }
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          if (url.includes("webapi.115.com/files/add")) {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            const pid = params.get("pid") ?? "0";
+            const cname = params.get("cname") ?? "";
+            const list = foldersByParent.get(pid) ?? [];
+            const newCid = String(nextCid++);
+            list.push({ cid: newCid, name: cname });
+            foldersByParent.set(pid, list);
+            foldersByParent.set(newCid, []);
+            cidToPath.set(newCid, `${cidToPath.get(pid) ?? ""}/${cname}`);
+            return new Response(JSON.stringify({ state: true, cid: newCid }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          if (url.includes("webapi.115.com/files")) {
+            const parsed = new URL(url);
+            const cid = parsed.searchParams.get("cid") ?? "0";
+            if (!cidToPath.has(cid)) {
+              return new Response(JSON.stringify({ state: false, errno: 20003, error: "not found" }), {
+                status: 200,
+                headers: { "content-type": "application/json" }
+              });
+            }
+            const children = (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name }));
+            return new Response(JSON.stringify({ state: true, data: children }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          if (url.includes("webapi.115.com/share/receive")) {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            const code = params.get("share_code") ?? "";
+            const targetCid = params.get("cid") ?? "";
+            receivedByShare.set(code, targetCid);
+            return new Response(JSON.stringify({ state: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }
+      });
+
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "starfire-req21-client", version: "1.2.0" });
+      await Promise.all([server.connect(sT), client.connect(cT)]);
+
+      try {
+        // 1. Search with real user prompt -> 3 distinct season packs
+        const searchRes = await client.callTool({
+          name: "search_media_resources",
+          arguments: { query: "我想看Re:从零开始的异世界生活全部剧集 第一季到第四季" }
+        });
+        const sc = searchRes.structuredContent as {
+          seasonGroups: Array<{ packId: string; recommendedFolderPath: string }>;
+        };
+        expect(sc.seasonGroups.map((g) => g.packId)).toEqual(["season-01", "season-02", "season-04"]);
+
+        // 2. Multi-season save via packIds -> 3 separate 115 folders
+        const multiRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: { packIds: ["season-01", "season-02", "season-04"] }
+        });
+        expect(multiRes.isError).toBe(false);
+        const multiSc = multiRes.structuredContent as {
+          multiSeason: boolean;
+          succeededCount: number;
+          seasonResults: Array<{ seasonNumber: number; targetCid: string; folderPath: string }>;
+        };
+        expect(multiSc.multiSeason).toBe(true);
+        expect(multiSc.succeededCount).toBe(3);
+
+        const cidS1 = receivedByShare.get("swrez01");
+        const cidS2 = receivedByShare.get("swrez02");
+        const cidS4 = receivedByShare.get("swrez04");
+        expect(cidS1 && cidS2 && cidS4).toBeTruthy();
+        expect(new Set([cidS1, cidS2, cidS4]).size).toBe(3);
+        expect(cidToPath.get(cidS1!)).toBe("/追剧/Re 从零开始的异世界生活/Season 01");
+        expect(cidToPath.get(cidS2!)).toBe("/追剧/Re 从零开始的异世界生活/Season 02");
+        expect(cidToPath.get(cidS4!)).toBe("/追剧/Re 从零开始的异世界生活/Season 04");
+
+        // 3. Explicit items pointing at Season 04 must NEVER be hijacked to remembered Season 01 CID
+        receivedByShare.clear();
+        const explicitS4Res = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            folderPath: "/Re 从零开始的异世界生活/Season 04",
+            items: [
+              {
+                url: "https://115.com/s/swrez04?password=dddd",
+                extractCode: "dddd",
+                label: "[DBD-Raws][Re: 从零开始的异世界生活 第四季][01-19TV全集+SP]"
+              }
+            ]
+          }
+        });
+        expect(explicitS4Res.isError).toBe(false);
+        expect(receivedByShare.get("swrez04")).toBe(cidS4);
+        expect(receivedByShare.get("swrez04")).not.toBe(cidS1);
+
+        // 4. Mixed-season candidateIndices with wrong folderPath='/.../Season 01' auto-partitions per season
+        receivedByShare.clear();
+        const autoRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            candidateIndices: [1, 2, 3],
+            folderPath: "/Re 从零开始的异世界生活/Season 01"
+          }
+        });
+        expect(autoRes.isError).toBe(false);
+        expect(receivedByShare.get("swrez01")).toBe(cidS1);
+        expect(receivedByShare.get("swrez02")).toBe(cidS2);
+        expect(receivedByShare.get("swrez04")).toBe(cidS4);
+
+        // 5. Cycle 12 M5: passing Season 01 existingTargetCid with Season 04 item must NOT hijack or corrupt store!
+        receivedByShare.clear();
+        const hijackAttempt = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            folderPath: "/Re 从零开始的异世界生活",
+            existingTargetCid: cidS1,
+            items: [
+              {
+                url: "https://115.com/s/swrez04?password=dddd",
+                extractCode: "dddd",
+                label: "[DBD-Raws][Re: 从零开始的异世界生活 第四季]"
+              }
+            ]
+          }
+        });
+        expect(hijackAttempt.isError).toBe(false);
+        expect(receivedByShare.get("swrez04")).toBe(cidS4);
+        expect(receivedByShare.get("swrez04")).not.toBe(cidS1);
+
+        // 6. Cycle 12 M5: explicit packId=season-04 + wrong folderPath=Season 01 + existingTargetCid=cidS4 must reject
+        const conflictRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            packId: "season-04",
+            folderPath: "/Re 从零开始的异世界生活/Season 01",
+            existingTargetCid: cidS4
+          }
+        });
+        expect(conflictRes.isError).toBe(true);
+        expect((conflictRes.content as Array<{ text: string }>)[0]?.text ?? "").toContain("不匹配");
+
+        // 7. Cycle 12 H2: after worker restart (no lastSearchResult), '/追剧/进击的巨人/Season 04' must NOT record seriesTitle='追剧'
+        const { readFileSync } = await import("node:fs");
+        const { join: pathJoin } = await import("node:path");
+        const { server: restartedSrv, pan115AuthManager: restartedMgr } = createMediaFinderServer({
+          secretStore: store,
+          config: {
+            ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+            dataDir,
+            pan115DefaultCid: "900",
+            pan115RootConfigured: true,
+            pan115DefaultFolderLabel: "/追剧"
+          },
+          fetchImpl: async (url: string, init?: RequestInit) => {
+            if (url.includes("webapi.115.com/share/snap")) {
+              return new Response(
+                JSON.stringify({
+                  state: true,
+                  data: { shareinfo: { share_title: "进击的巨人 第四季" }, count: 1, list: [{ cid: "f_aot4", n: "进击的巨人 第四季", s: 100 }] }
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+              );
+            }
+            if (url.includes("webapi.115.com/files/add")) {
+              const params = new URLSearchParams(String(init?.body ?? ""));
+              const pid = params.get("pid") ?? "0";
+              const cname = params.get("cname") ?? "";
+              const list = foldersByParent.get(pid) ?? [];
+              const newCid = String(nextCid++);
+              list.push({ cid: newCid, name: cname });
+              foldersByParent.set(pid, list);
+              foldersByParent.set(newCid, []);
+              cidToPath.set(newCid, `${cidToPath.get(pid) ?? ""}/${cname}`);
+              return new Response(JSON.stringify({ state: true, cid: newCid }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            if (url.includes("webapi.115.com/files")) {
+              const cid = new URL(url).searchParams.get("cid") ?? "0";
+              const children = (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name }));
+              return new Response(JSON.stringify({ state: true, data: children }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            if (url.includes("webapi.115.com/share/receive")) {
+              return new Response(JSON.stringify({ state: true }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            return new Response("{}", { status: 404 });
+          }
+        });
+        const [rCT, rST] = InMemoryTransport.createLinkedPair();
+        const rClient = new Client({ name: "restarted-h2", version: "1.2.0" });
+        await Promise.all([restartedSrv.connect(rST), rClient.connect(rCT)]);
+        try {
+          const restartedRes = await rClient.callTool({
+            name: "save_115_season_pack",
+            arguments: {
+              folderPath: "/追剧/进击的巨人/Season 04",
+              items: [{ url: "https://115.com/s/swaot4?password=zzzz", extractCode: "zzzz", label: "进击的巨人 第四季" }]
+            }
+          });
+          expect(restartedRes.isError).toBe(false);
+          const stored = JSON.parse(readFileSync(pathJoin(dataDir, "series-folders.json"), "utf8")) as {
+            entries: Array<{ seriesTitle: string; seasonNumber: number; folderPath: string }>;
+          };
+          expect(stored.entries.some((e) => e.seriesTitle === "追剧")).toBe(false);
+          expect(stored.entries.some((e) => e.seriesTitle === "进击的巨人" && e.seasonNumber === 4)).toBe(true);
+        } finally {
+          await restartedMgr.closeActiveSession();
+          await rClient.close();
+          await restartedSrv.close();
+        }
+
+        // 8. Cycle 12 H3: mid-batch COOKIE_EXPIRED across packIds reports completedSeasons & pendingSeasons
+        let failSecondShare = false;
+        const { server: midSrv, pan115AuthManager: midMgr } = createMediaFinderServer({
+          secretStore: store,
+          openBrowserImpl: async () => false,
+          config: {
+            ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+            dataDir,
+            pan115DefaultCid: "900",
+            pan115RootConfigured: true,
+            pan115DefaultFolderLabel: "/追剧"
+          },
+          providers: [
+            {
+              name: "mock-h3",
+              async search() {
+                return [
+                  { provider: "mock-h3", title: "测试番剧 第一季 1080p", url: "https://115.com/s/swh3s1?password=aaaa", extractCode: "aaaa", sourceType: "pan115" },
+                  { provider: "mock-h3", title: "测试番剧 第二季 1080p", url: "https://115.com/s/swh3s2?password=bbbb", extractCode: "bbbb", sourceType: "pan115" },
+                  { provider: "mock-h3", title: "测试番剧 第三季 1080p", url: "https://115.com/s/swh3s3?password=cccc", extractCode: "cccc", sourceType: "pan115" }
+                ];
+              }
+            }
+          ],
+          fetchImpl: async (url: string, init?: RequestInit) => {
+            if (url.includes("qrcodeapi.115.com/api/1.0/")) {
+              return new Response(JSON.stringify({ state: 1, data: { uid: "h3-qr", time: 1, sign: "s", qrcode: "https://115.com/scan/h3" } }), { status: 200 });
+            }
+            if (url.includes("qrcodeapi.115.com/get/status/")) {
+              return new Response(JSON.stringify({ state: 1, data: { status: 0 } }), { status: 200 });
+            }
+            if (url.includes("webapi.115.com/share/snap")) {
+              const code = new URL(url).searchParams.get("share_code") ?? "";
+              if (code === "swh3s2" && failSecondShare) {
+                return new Response(JSON.stringify({ state: false, errno: 99, error: "请重新登录" }), { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({ state: true, data: { shareinfo: { share_title: code }, count: 1, list: [{ cid: `f_${code}`, n: code, s: 100 }] } }),
+                { status: 200 }
+              );
+            }
+            if (url.includes("webapi.115.com/files/add")) {
+              const params = new URLSearchParams(String(init?.body ?? ""));
+              const pid = params.get("pid") ?? "0";
+              const cname = params.get("cname") ?? "";
+              const list = foldersByParent.get(pid) ?? [];
+              const newCid = String(nextCid++);
+              list.push({ cid: newCid, name: cname });
+              foldersByParent.set(pid, list);
+              foldersByParent.set(newCid, []);
+              cidToPath.set(newCid, `${cidToPath.get(pid) ?? ""}/${cname}`);
+              return new Response(JSON.stringify({ state: true, cid: newCid }), { status: 200 });
+            }
+            if (url.includes("webapi.115.com/files")) {
+              const cid = new URL(url).searchParams.get("cid") ?? "0";
+              return new Response(JSON.stringify({ state: true, data: (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name })) }), { status: 200 });
+            }
+            if (url.includes("webapi.115.com/share/receive")) {
+              failSecondShare = true;
+              return new Response(JSON.stringify({ state: true }), { status: 200 });
+            }
+            return new Response("{}", { status: 404 });
+          }
+        });
+        const [mCT, mST] = InMemoryTransport.createLinkedPair();
+        const mClient = new Client({ name: "mid-h3", version: "1.2.0" });
+        await Promise.all([midSrv.connect(mST), mClient.connect(mCT)]);
+        try {
+          await mClient.callTool({ name: "search_media_resources", arguments: { query: "测试番剧 第一季到第三季" } });
+          const midRes = await mClient.callTool({
+            name: "save_115_season_pack",
+            arguments: { packIds: ["season-01", "season-02", "season-03"] }
+          });
+          expect(midRes.isError).toBe(true);
+          const midSc = midRes.structuredContent as {
+            completedSeasons: Array<{ seasonNumber: number }>;
+            pendingSeasons: Array<{ seasonNumber: number }>;
+            qrLogin: { active: boolean };
+          };
+          expect(midSc.completedSeasons.map((c) => c.seasonNumber)).toEqual([1]);
+          expect(midSc.pendingSeasons.map((p) => p.seasonNumber)).toEqual([2, 3]);
+          expect(midSc.qrLogin.active).toBe(true);
+          expect((midRes.content as Array<{ text: string }>)[0]?.text ?? "").toContain("已完成季别");
+        } finally {
+          await midMgr.closeActiveSession();
+          await mClient.close();
+          await midSrv.close();
+        }
+
+        // 9. Cycle 12 H1: 3-segment folderPath ('/影视/ReZero/Season 01') must NOT match '影视' against series alias at cid=0
+        const h1Folders: Record<string, Array<{ cid: string; name: string }>> = {
+          "0": [{ cid: "777", name: "Re:ゼロから始める異世界生活" }]
+        };
+        const h1Created: string[] = [];
+        let h1NextCid = 800;
+        const h1DataDir = mkdtempSync(join(tmpdir(), "starfire-h1-"));
+        const { server: h1Srv, pan115AuthManager: h1Mgr } = createMediaFinderServer({
+          secretStore: store,
+          config: {
+            ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+            dataDir: h1DataDir,
+            pan115DefaultCid: "0",
+            pan115RootConfigured: true,
+            pan115DefaultFolderLabel: "/"
+          },
+          providers: [
+            {
+              name: "mock-h1",
+              async search() {
+                return [
+                  {
+                    provider: "mock-h1",
+                    title: "Re:从零开始的异世界生活 第一季",
+                    url: "https://115.com/s/swh1s1?password=aaaa",
+                    extractCode: "aaaa",
+                    sourceType: "pan115"
+                  }
+                ];
+              }
+            }
+          ],
+          fetchImpl: async (url: string, init?: RequestInit) => {
+            if (url.includes("api.bgm.tv")) {
+              return new Response(
+                JSON.stringify({
+                  data: [
+                    {
+                      id: 140001,
+                      type: 2,
+                      name: "Re:ゼロから始める異世界生活",
+                      name_cn: "Re：从零开始的异世界生活",
+                      date: "2016-04-04",
+                      eps: 25
+                    }
+                  ]
+                }),
+                { status: 200, headers: { "content-type": "application/json" } }
+              );
+            }
+            if (url.includes("webapi.115.com/share/snap")) {
+              return new Response(
+                JSON.stringify({ state: true, data: { shareinfo: { share_title: "ReZero S1" }, count: 1, list: [{ cid: "f_h1", n: "ReZero S1", s: 100 }] } }),
+                { status: 200, headers: { "content-type": "application/json" } }
+              );
+            }
+            if (url.includes("webapi.115.com/files/add")) {
+              const params = new URLSearchParams(String(init?.body ?? ""));
+              const pid = params.get("pid") ?? "0";
+              const cname = params.get("cname") ?? "";
+              h1Created.push(`${pid}:${cname}`);
+              const cid = String(h1NextCid++);
+              (h1Folders[pid] ??= []).push({ cid, name: cname });
+              h1Folders[cid] = [];
+              return new Response(JSON.stringify({ state: true, cid }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            if (url.includes("webapi.115.com/files")) {
+              const cid = new URL(url).searchParams.get("cid") ?? "0";
+              return new Response(
+                JSON.stringify({ state: true, data: (h1Folders[cid] ?? []).map((f) => ({ cid: f.cid, n: f.name })) }),
+                { status: 200, headers: { "content-type": "application/json" } }
+              );
+            }
+            if (url.includes("webapi.115.com/share/receive")) {
+              return new Response(JSON.stringify({ state: true }), { status: 200, headers: { "content-type": "application/json" } });
+            }
+            return new Response("{}", { status: 404 });
+          }
+        });
+        const [h1CT, h1ST] = InMemoryTransport.createLinkedPair();
+        const h1Client = new Client({ name: "h1-client", version: "1.2.0" });
+        await Promise.all([h1Srv.connect(h1ST), h1Client.connect(h1CT)]);
+        try {
+          await h1Client.callTool({ name: "search_media_resources", arguments: { query: "Re:从零开始的异世界生活 动漫 第一季" } });
+          const h1Res = await h1Client.callTool({
+            name: "save_115_season_pack",
+            arguments: {
+              folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+              packId: "season-01"
+            }
+          });
+          expect(h1Res.isError).toBe(false);
+          // '影视' MUST be created at cid=0 (NOT hijacked into existing cid=777 'Re:ゼロから始める異世界生活'!)
+          expect(h1Created[0]).toBe("0:影视");
+          expect(h1Created[1]).toBe("800:Re：从零开始的异世界生活");
+          expect(h1Created[2]).toBe("801:Season 01");
+        } finally {
+          await h1Mgr.closeActiveSession();
+          await h1Client.close();
+          await h1Srv.close();
+          rmSync(h1DataDir, { recursive: true, force: true });
+        }
+      } finally {
+        await pan115AuthManager.closeActiveSession();
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("REQ-22: supports Agent-supplied searchKeywords + explicit seasonPlans routing S1, subtitle-only S3, and /Specials with security guards", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dataDir = mkdtempSync(join(tmpdir(), "starfire-req22-"));
+    try {
+      const store = new MemorySecretStore({
+        PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+      });
+      const foldersByParent = new Map<string, Array<{ cid: string; name: string }>>([
+        ["0", [{ cid: "777", name: "Re:ゼロから始める異世界生活" }]]
+      ]);
+      const cidToPath = new Map<string, string>([
+        ["0", "/"],
+        ["777", "/Re:ゼロから始める異世界生活"]
+      ]);
+      let nextCid = 2001;
+      const receivedByShare = new Map<string, string>();
+      const createdAtParent: string[] = [];
+
+      const { server, pan115AuthManager } = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+          dataDir,
+          pan115DefaultCid: "0",
+          pan115RootConfigured: true,
+          pan115DefaultFolderLabel: "/"
+        },
+        providers: [
+          {
+            name: "mock-req22",
+            async search(kws) {
+              const kw = kws[0] ?? "";
+              if (kw.includes("第一季")) {
+                return [
+                  {
+                    provider: "mock-req22",
+                    title: "Re：从零开始的异世界生活 第一季 1080p",
+                    url: "https://115.com/s/sw22s1?password=aaaa",
+                    extractCode: "aaaa",
+                    sourceType: "pan115"
+                  }
+                ];
+              }
+              if (kw.includes("第三季") || kw.includes("袭击篇")) {
+                return [
+                  {
+                    provider: "mock-req22",
+                    title: "Re：从零开始的异世界生活 袭击篇 1080p",
+                    url: "https://115.com/s/sw22s3?password=cccc",
+                    extractCode: "cccc",
+                    sourceType: "pan115"
+                  }
+                ];
+              }
+              if (kw.includes("OVA") || kw.includes("冰结之绊")) {
+                return [
+                  {
+                    provider: "mock-req22",
+                    title: "Re：从零开始的异世界生活 冰结之绊 OVA",
+                    url: "https://115.com/s/sw22ova?password=oooo",
+                    extractCode: "oooo",
+                    sourceType: "pan115"
+                  }
+                ];
+              }
+              return [];
+            }
+          }
+        ],
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.includes("api.bgm.tv")) {
+            return new Response(
+              JSON.stringify({
+                data: [
+                  {
+                    id: 140001,
+                    type: 2,
+                    name: "Re:ゼロから始める異世界生活",
+                    name_cn: "Re：从零开始的异世界生活",
+                    date: "2016-04-04",
+                    eps: 25
+                  }
+                ]
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          if (url.includes("webapi.115.com/share/snap")) {
+            const code = new URL(url).searchParams.get("share_code") ?? "";
+            const titleMap: Record<string, string> = {
+              sw22s1: "ReZero 第一季",
+              sw22s3: "ReZero 袭击篇 反击篇",
+              sw22ova: "冰结之绊 OVA"
+            };
+            return new Response(
+              JSON.stringify({
+                state: true,
+                data: {
+                  shareinfo: { share_title: titleMap[code] ?? code },
+                  count: 1,
+                  list: [{ cid: `fid_${code}`, n: titleMap[code] ?? code, s: 1024 }]
+                }
+              }),
+              { status: 200, headers: { "content-type": "application/json" } }
+            );
+          }
+          if (url.includes("webapi.115.com/files/add")) {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            const pid = params.get("pid") ?? "0";
+            const cname = params.get("cname") ?? "";
+            createdAtParent.push(`${pid}:${cname}`);
+            const newCid = String(nextCid++);
+            const list = foldersByParent.get(pid) ?? [];
+            list.push({ cid: newCid, name: cname });
+            foldersByParent.set(pid, list);
+            foldersByParent.set(newCid, []);
+            cidToPath.set(newCid, `${cidToPath.get(pid) === "/" ? "" : cidToPath.get(pid) ?? ""}/${cname}`);
+            return new Response(JSON.stringify({ state: true, cid: newCid }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          if (url.includes("webapi.115.com/files")) {
+            const cid = new URL(url).searchParams.get("cid") ?? "0";
+            const children = (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name }));
+            return new Response(JSON.stringify({ state: true, data: children }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          if (url.includes("webapi.115.com/share/receive")) {
+            const params = new URLSearchParams(String(init?.body ?? ""));
+            receivedByShare.set(params.get("share_code") ?? "", params.get("cid") ?? "");
+            return new Response(JSON.stringify({ state: true }), {
+              status: 200,
+              headers: { "content-type": "application/json" }
+            });
+          }
+          return new Response("{}", { status: 404 });
+        }
+      });
+
+      const [cT, sT] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "starfire-req22-client", version: "1.2.0" });
+      await Promise.all([server.connect(sT), client.connect(cT)]);
+
+      try {
+        // 1. Agent supplies structured canonicalTitle + searchKeywords
+        const searchRes = await client.callTool({
+          name: "search_media_resources",
+          arguments: {
+            query: "Re:从零开始的异世界生活 第一季到第四季 含OVA",
+            canonicalTitle: "Re：从零开始的异世界生活",
+            aliases: ["ReZero"],
+            seasonFrom: 1,
+            seasonTo: 4,
+            searchKeywords: ["ReZero 第一季", "ReZero 袭击篇", "ReZero 冰结之绊 OVA"]
+          }
+        });
+        const sc = searchRes.structuredContent as {
+          searchedKeywords: string[];
+          candidates: Array<{ index: number; url: string; seasonConfidence?: string }>;
+        };
+        expect(sc.searchedKeywords).toEqual(["ReZero 第一季", "ReZero 袭击篇", "ReZero 冰结之绊 OVA"]);
+        const idxS1 = sc.candidates.find((c) => c.url.includes("sw22s1"))!.index;
+        const idxS3 = sc.candidates.find((c) => c.url.includes("sw22s3"))!.index;
+        const idxOva = sc.candidates.find((c) => c.url.includes("sw22ova"))!.index;
+
+        // 2. Security validation rejections on seasonPlans
+        const badSeasonKind = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              { seasonNumber: 1, folderKind: "specials", folderPath: "/ReZero/Specials", candidateIndices: [idxOva] }
+            ]
+          }
+        });
+        expect(badSeasonKind.isError).toBe(true);
+
+        const badPath = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              { seasonNumber: 0, folderKind: "specials", folderPath: "/../..", candidateIndices: [idxOva] }
+            ]
+          }
+        });
+        expect(badPath.isError).toBe(true);
+
+        const badRisk = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 0,
+                folderKind: "specials",
+                folderPath: "/ReZero/Specials",
+                items: [{ url: "https://115.com/s/swbad", label: "virus_installer.exe" }]
+              }
+            ]
+          }
+        });
+        expect(badRisk.isError).toBe(true);
+
+        const badChannel = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/ReZero/Season 01",
+                items: [{ url: "https://pan.baidu.com/s/1abc", label: "S1" }]
+              }
+            ]
+          }
+        });
+        expect(badChannel.isError).toBe(true);
+
+        // 3. Explicit 3-segment seasonPlans routing S1, subtitle-only S3, and /影视/Re：从零开始的异世界生活/Specials
+        const saveRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                candidateIndices: [idxS1]
+              },
+              {
+                seasonNumber: 3,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 03",
+                candidateIndices: [idxS3]
+              },
+              {
+                seasonNumber: 0,
+                folderKind: "specials",
+                folderPath: "/影视/Re：从零开始的异世界生活/Specials",
+                candidateIndices: [idxOva]
+              }
+            ]
+          }
+        });
+        expect(saveRes.isError).toBe(false);
+        const saveSc = saveRes.structuredContent as {
+          succeededCount: number;
+          seasonResults: Array<{ seasonNumber: number; folderKind: string; targetCid: string; folderPath: string }>;
+        };
+        expect(saveSc.succeededCount).toBe(3);
+
+        // '影视' MUST be created at cid=0 (NOT hijacked by existing cid=777 series alias!)
+        expect(createdAtParent[0]).toBe("0:影视");
+        const cidS1 = receivedByShare.get("sw22s1")!;
+        const cidS3 = receivedByShare.get("sw22s3")!;
+        const cidOva = receivedByShare.get("sw22ova")!;
+        expect(new Set([cidS1, cidS3, cidOva]).size).toBe(3);
+        expect(cidToPath.get(cidS1)).toBe("/影视/Re：从零开始的异世界生活/Season 01");
+        expect(cidToPath.get(cidS3)).toBe("/影视/Re：从零开始的异世界生活/Season 03");
+        expect(cidToPath.get(cidOva)).toBe("/影视/Re：从零开始的异世界生活/Specials");
+
+        // 4. Reject cross-kind existingTargetCid conflict (passing Specials CID for Season 01)
+        const crossKindConflict = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                existingTargetCid: cidOva,
+                candidateIndices: [idxS1]
+              }
+            ]
+          }
+        });
+        expect(crossKindConflict.isError).toBe(true);
+        expect((crossKindConflict.content as Array<{ text: string }>)[0]?.text ?? "").toContain("不匹配");
+
+        // 5. Follow-up search surfaces all 3 rememberedFolders (incl. specials)
+        const followUp = await client.callTool({
+          name: "search_media_resources",
+          arguments: {
+            query: "ReZero",
+            canonicalTitle: "Re：从零开始的异世界生活",
+            searchKeywords: ["ReZero 第一季"]
+          }
+        });
+        const fuSc = followUp.structuredContent as {
+          rememberedFolders: Array<{ seasonNumber: number; folderKind: string; targetCid: string }>;
+        };
+        expect(fuSc.rememberedFolders.map((f) => `${f.seasonNumber}:${f.folderKind}:${f.targetCid}`)).toEqual([
+          `1:season:${cidS1}`,
+          `3:season:${cidS3}`,
+          `0:specials:${cidOva}`
+        ]);
+
+        // 6. Cycle 13 regressions: contradictory (seasonNumber, folderKind), combined candidateIndices+items dedup & >20 cap, cross-series CID hijack
+        const badZeroSeason = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [{ seasonNumber: 0, folderKind: "season", folderPath: "/ReZero/Season 01", candidateIndices: [idxS1] }]
+          }
+        });
+        expect(badZeroSeason.isError).toBe(true);
+
+        const badOneBundle = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [{ seasonNumber: 1, folderKind: "bundle", folderPath: "/ReZero/Season 01", candidateIndices: [idxS1] }]
+          }
+        });
+        expect(badOneBundle.isError).toBe(true);
+
+        // Deduplicate identical URL when passed via both candidateIndices and items
+        const dedupPlanRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                candidateIndices: [idxS1],
+                items: [{ url: "https://115cdn.com/s/sw22s1?password=aaaa", extractCode: "aaaa", label: "dup" }]
+              }
+            ]
+          }
+        });
+        expect(dedupPlanRes.isError).toBe(false);
+        expect((dedupPlanRes.structuredContent as { succeededCount: number }).succeededCount).toBe(1);
+
+        // Reject combined >20 unique URLs
+        const tooManyItems = Array.from({ length: 20 }, (_, i) => ({
+          url: `https://115.com/s/swtoomany${String(i + 1).padStart(2, "0")}`,
+          label: `ep ${i + 1}`
+        }));
+        const capRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                candidateIndices: [idxS1],
+                items: tooManyItems
+              }
+            ]
+          }
+        });
+        expect(capRes.isError).toBe(true);
+        expect((capRes.content as Array<{ text: string }>)[0]?.text ?? "").toContain("上限 20");
+
+        // Cross-series CID hijack guard: Series B cannot reuse Series A's Season 01 CID
+        const { SeriesFolderStore } = await import("../src/storage/series-folders.js");
+        new SeriesFolderStore(dataDir).remember({
+          externalId: "tmdb:tv:999999",
+          seriesTitle: "完全不同的剧",
+          aliases: ["OtherSeries"],
+          seasonNumber: 1,
+          folderKind: "season",
+          baseCid: "0",
+          targetCid: "8888",
+          folderPath: "/完全不同的剧/Season 01",
+          relativeFolderPath: "/完全不同的剧/Season 01",
+          transferredEpisodes: [1]
+        });
+        const crossSeriesRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                existingTargetCid: "8888",
+                candidateIndices: [idxS1]
+              }
+            ]
+          }
+        });
+        expect(crossSeriesRes.isError).toBe(true);
+        expect((crossSeriesRes.content as Array<{ text: string }>)[0]?.text ?? "").toContain("跨剧/跨季");
+
+        // Mid-batch auth failure in seasonPlans reports Specials label cleanly in pendingSeasons
+        let expireOnOva = false;
+        const { server: mid22Srv, pan115AuthManager: mid22Mgr } = createMediaFinderServer({
+          secretStore: store,
+          openBrowserImpl: async () => false,
+          config: {
+            ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+            dataDir,
+            pan115DefaultCid: "0",
+            pan115RootConfigured: true,
+            pan115DefaultFolderLabel: "/"
+          },
+          fetchImpl: async (url: string) => {
+            if (url.includes("qrcodeapi.115.com/api/1.0/")) {
+              return new Response(JSON.stringify({ state: 1, data: { uid: "m22", time: 1, sign: "s", qrcode: "https://115.com/scan/m22" } }), { status: 200 });
+            }
+            if (url.includes("qrcodeapi.115.com/get/status/")) {
+              return new Response(JSON.stringify({ state: 1, data: { status: 0 } }), { status: 200 });
+            }
+            if (url.includes("webapi.115.com/share/snap")) {
+              const code = new URL(url).searchParams.get("share_code") ?? "";
+              if (code === "sw22ova" && expireOnOva) {
+                return new Response(JSON.stringify({ state: false, errno: 99, error: "expired" }), { status: 200 });
+              }
+              return new Response(
+                JSON.stringify({ state: true, data: { shareinfo: { share_title: code }, count: 1, list: [{ cid: `f_${code}`, n: code, s: 100 }] } }),
+                { status: 200 }
+              );
+            }
+            if (url.includes("webapi.115.com/files")) {
+              const cid = new URL(url).searchParams.get("cid") ?? "0";
+              return new Response(JSON.stringify({ state: true, data: (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name })) }), { status: 200 });
+            }
+            if (url.includes("webapi.115.com/share/receive")) {
+              expireOnOva = true;
+              return new Response(JSON.stringify({ state: true }), { status: 200 });
+            }
+            return new Response("{}", { status: 404 });
+          }
+        });
+        const [m22CT, m22ST] = InMemoryTransport.createLinkedPair();
+        const m22Client = new Client({ name: "mid-22", version: "1.2.0" });
+        await Promise.all([mid22Srv.connect(m22ST), m22Client.connect(m22CT)]);
+        try {
+          const mid22Res = await m22Client.callTool({
+            name: "save_115_season_pack",
+            arguments: {
+              seasonPlans: [
+                {
+                  seasonNumber: 1,
+                  folderKind: "season",
+                  folderPath: "/影视/Re：从零开始的异世界生活/Season 01",
+                  items: [{ url: "https://115.com/s/sw22s1?password=aaaa", extractCode: "aaaa", label: "S1" }]
+                },
+                {
+                  seasonNumber: 0,
+                  folderKind: "specials",
+                  folderPath: "/影视/Re：从零开始的异世界生活/Specials",
+                  items: [{ url: "https://115.com/s/sw22ova?password=oooo", extractCode: "oooo", label: "OVA" }]
+                }
+              ]
+            }
+          });
+          expect(mid22Res.isError).toBe(true);
+          const m22Sc = mid22Res.structuredContent as {
+            completedSeasons: Array<{ seasonNumber: number; folderKind: string; seasonLabel: string }>;
+            pendingSeasons: Array<{ seasonNumber: number; folderKind: string; seasonLabel: string }>;
+          };
+          expect(m22Sc.completedSeasons[0]?.seasonLabel).toBe("第 1 季");
+          expect(m22Sc.pendingSeasons[0]?.folderKind).toBe("specials");
+          expect(m22Sc.pendingSeasons[0]?.seasonLabel).toBe("Specials (OVA/SP)");
+        } finally {
+          await mid22Mgr.closeActiveSession();
+          await m22Client.close();
+          await mid22Srv.close();
+        }
+      } finally {
+        await pan115AuthManager.closeActiveSession();
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -23,12 +23,18 @@ export type ResourceSourceType = "pan115" | "baidu" | "magnet" | "ed2k" | "quark
 
 export type RiskLevel = "low" | "medium" | "high";
 
+export type SeriesFolderKind = "season" | "specials" | "bundle";
+
+export type SeasonConfidence = "explicit" | "inferred_default" | "ambiguous";
+
 export interface MediaIntent {
   rawQuery: string;
   cleanedTitle: string;
   mediaType: MediaType;
   year?: number;
   season?: number;
+  seasonFrom?: number;
+  seasonTo?: number;
   episode?: number;
   episodeFrom?: number;
   episodeTo?: number;
@@ -56,11 +62,16 @@ export interface MediaMetadata {
 
 export interface SearchQueryOptions {
   query: string;
+  canonicalTitle?: string;
+  aliases?: string[];
   mediaType?: MediaType;
   year?: number;
   season?: number;
+  seasonFrom?: number;
+  seasonTo?: number;
   episodeFrom?: number;
   episodeTo?: number;
+  searchKeywords?: string[];
   preferredResolution?: MediaIntent["preferredResolution"];
   sourceFilter?: ResourceSourceType[];
   maxResults?: number;
@@ -102,13 +113,26 @@ export interface ResourceCandidate {
   riskReasons: string[];
   requiresManualConfirmation: boolean;
   recommendedChannel: "115" | "baidu" | "manual";
+  inferredSeasons?: number[];
+  seasonConfidence?: SeasonConfidence;
   updatedAt?: string;
+}
+
+export interface RememberedFolderSummary {
+  seasonNumber: number;
+  folderKind: SeriesFolderKind;
+  targetCid: string;
+  folderPath: string;
+  relativeFolderPath?: string;
+  transferredEpisodes: number[];
 }
 
 export interface SearchAggregationResult {
   intent: MediaIntent;
   metadata: MediaMetadata | null;
   metadataWarnings: string[];
+  searchedKeywords?: string[];
+  rememberedFolders?: RememberedFolderSummary[];
   candidates: ResourceCandidate[];
   seasonGroups: SeasonPackGroup[];
   totalRawCount: number;

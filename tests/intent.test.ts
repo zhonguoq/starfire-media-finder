@@ -117,4 +117,42 @@ describe("REQ-01: parseMediaIntent", () => {
     expect(ongoing.mediaType).toBe("tv");
     expect(ongoing.cleanedTitle).toBe("三体");
   });
+
+  it("REQ-21: parses multi-season ranges ('第一季到第四季', 'S01-S04', '全4季', '第二期', '2nd Season') without collapsing to season=1", () => {
+    const rezero = parseMediaIntent("我想看Re:从零开始的异世界生活全部剧集 第一季到第四季");
+    expect(rezero.season).toBeUndefined();
+    expect(rezero.seasonFrom).toBe(1);
+    expect(rezero.seasonTo).toBe(4);
+    expect(rezero.mediaType).toBe("tv");
+    expect(rezero.cleanedTitle).toBe("Re 从零开始的异世界生活");
+
+    const sRange = parseMediaIntent("权力的游戏 S01-S04 4K");
+    expect(sRange.season).toBeUndefined();
+    expect(sRange.seasonFrom).toBe(1);
+    expect(sRange.seasonTo).toBe(4);
+    expect(sRange.cleanedTitle).toBe("权力的游戏");
+
+    const allFour = parseMediaIntent("进击的巨人 全4季 1080p");
+    expect(allFour.season).toBeUndefined();
+    expect(allFour.seasonFrom).toBe(1);
+    expect(allFour.seasonTo).toBe(4);
+    expect(allFour.cleanedTitle).toBe("进击的巨人");
+
+    const s2Ordinal = parseMediaIntent("Re:从零开始的异世界生活 2nd Season");
+    expect(s2Ordinal.season).toBe(2);
+    expect(s2Ordinal.mediaType).toBe("tv");
+
+    const s2Qi = parseMediaIntent("某科学的超电磁炮 第二期");
+    expect(s2Qi.season).toBe(2);
+    expect(s2Qi.mediaType).toBe("tv");
+
+    // Cycle 12 regressions (M6, M7): real titles containing "全部" & movie trilogies with "部"
+    const animeTitleWithAll = parseMediaIntent("全部成为F 1080p");
+    expect(animeTitleWithAll.cleanedTitle).toBe("全部成为F");
+    const movieWithAll = parseMediaIntent("全部都是我的错 电影");
+    expect(movieWithAll.cleanedTitle).toBe("全部都是我的错");
+    const lotr = parseMediaIntent("指环王 全三部");
+    expect(lotr.seasonFrom).toBeUndefined();
+    expect(lotr.seasonTo).toBeUndefined();
+  });
 });

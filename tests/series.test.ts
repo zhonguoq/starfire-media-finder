@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { buildDisplayFolderPath, buildSeasonPacks, parseChineseNumber, parseSeriesInfo, sanitizeFolderSegment } from "../src/search/series.js";
+import {
+  buildDisplayFolderPath,
+  buildSeasonPacks,
+  extractSeasonNumberFromFolderPath,
+  parseChineseNumber,
+  parseSeriesInfo,
+  sanitizeFolderSegment,
+  stripTrailingSeasonFolderSegment
+} from "../src/search/series.js";
 import type { ResourceCandidate } from "../src/types.js";
 
 function makeCand(overrides: Partial<ResourceCandidate> & { index: number; id: string; title: string }): ResourceCandidate {
@@ -269,5 +277,64 @@ describe("REQ-16: TV/Anime Season Parser & Scattered Episode Pack Assembler", ()
     expect(multiPacks[0]?.existingTargetCid).toBe("888");
     expect(multiPacks[0]?.recommendedFolderPath).toBe("/海贼王");
     expect(multiPacks[0]?.displayFolderPath).toBe("/追剧/海贼王");
+  });
+
+  it("REQ-21: parses '第一季到第四季', anime notations ('第二期'/'2期'/'2nd Season'/'第3部'), and top-level share folder names in fileNames", () => {
+    const multiZh = parseSeriesInfo("Re:从零开始的异世界生活 第一季到第四季");
+    expect(multiZh.seasons).toEqual([1, 2, 3, 4]);
+    expect(multiZh.isMultiSeason).toBe(true);
+
+    // Real Re:Zero S4 share folder name without .mkv extension or SxxExx marker!
+    const s4FromFolder = parseSeriesInfo("Re:从零开始的异世界生活", [
+      "[DBD-Raws][Re: 从零开始的异世界生活 第四季][01-19TV全集+SP]"
+    ]);
+    expect(s4FromFolder.seasons).toEqual([4]);
+    expect(s4FromFolder.isMultiSeason).toBe(false);
+    expect(s4FromFolder.isFullSeason).toBe(true);
+    expect(s4FromFolder.episodes).toHaveLength(19);
+    expect(s4FromFolder.episodes[0]).toBe(1);
+    expect(s4FromFolder.episodes[18]).toBe(19);
+
+    expect(parseSeriesInfo("Re:从零开始的异世界生活 2nd Season").seasons).toEqual([2]);
+    expect(parseSeriesInfo("Re:从零开始的异世界生活 第二期").seasons).toEqual([2]);
+    expect(parseSeriesInfo("Re:从零开始的异世界生活 3期").seasons).toEqual([3]);
+    // Cycle 12 (M7, L10): movie sequels ("教父 第2部") and variety shows ("奇葩说 全12期") must NOT create bogus seasons
+    expect(parseSeriesInfo("教父 第2部 4K").seasons).toEqual([]);
+    const variety = parseSeriesInfo("奇葩说 全12期");
+    expect(variety.seasons).toEqual([]);
+    expect(variety.expectedTotalEpisodes).toBe(12);
+
+    const packs = buildSeasonPacks({
+      seriesTitle: "Re：从零开始的异世界生活",
+      mediaType: "anime",
+      seasonFrom: 1,
+      seasonTo: 4,
+      candidates: [
+        makeCand({ index: 1, id: "rez1", title: "Re:从零开始的异世界生活 第一季 1080p" }),
+        makeCand({ index: 2, id: "rez2", title: "Re:从零开始的异世界生活 第二期 全集" }),
+        makeCand({
+          index: 3,
+          id: "rez4",
+          title: "Re:从零开始的异世界生活",
+          fileNames: ["[DBD-Raws][Re: 从零开始的异世界生活 第四季][01-19TV全集+SP]"]
+        })
+      ]
+    });
+    expect(packs.map((p) => p.packId)).toEqual(["season-01", "season-02", "season-04"]);
+    expect(packs.map((p) => p.recommendedFolderPath)).toEqual([
+      "/Re：从零开始的异世界生活/Season 01",
+      "/Re：从零开始的异世界生活/Season 02",
+      "/Re：从零开始的异世界生活/Season 04"
+    ]);
+
+    expect(extractSeasonNumberFromFolderPath("/追剧/Re：从零开始的异世界生活/Season 04")).toBe(4);
+    expect(extractSeasonNumberFromFolderPath("/追剧/Re：从零开始的异世界生活/第四季")).toBe(4);
+    expect(extractSeasonNumberFromFolderPath("/追剧/Re：从零开始的异世界生活")).toBeUndefined();
+    expect(stripTrailingSeasonFolderSegment("/Re：从零开始的异世界生活/Season 01")).toBe(
+      "/Re：从零开始的异世界生活"
+    );
+    expect(stripTrailingSeasonFolderSegment("/Season 01")).toBe("");
+    expect(extractSeasonNumberFromFolderPath("/ReZero/2nd Season")).toBe(2);
+    expect(extractSeasonNumberFromFolderPath("/ReZero/2期")).toBe(2);
   });
 });

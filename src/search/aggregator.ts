@@ -1,6 +1,15 @@
 import type { Pan115ShareInspectResult } from "../adapters/pan115.js";
+import { parseMediaIntent } from "../metadata/intent.js";
 import type { MetadataService } from "../metadata/service.js";
-import type { MediaIntent, MediaMetadata, ResourceCandidate, SearchAggregationResult, SearchQueryOptions } from "../types.js";
+import type {
+  MediaIntent,
+  MediaMetadata,
+  RawProviderItem,
+  RememberedFolderSummary,
+  ResourceCandidate,
+  SearchAggregationResult,
+  SearchQueryOptions
+} from "../types.js";
 import {
   assessCandidateRisk,
   extractResolutionTags,
@@ -10,7 +19,12 @@ import {
   formatBytes
 } from "./filter.js";
 import type { SearchProvider } from "./pansou.js";
-import { buildSeasonPacks, type RememberedFolderHint } from "./series.js";
+import {
+  buildSeasonPacks,
+  classifyCandidateSeasonSignal,
+  parseSeriesInfo,
+  type RememberedFolderHint
+} from "./series.js";
 
 export type Pan115ShareInspector = (
   shareUrl: string,
@@ -25,6 +39,9 @@ export interface Pan115BatchInspector {
 }
 
 const MAX_PAN115_ENRICH_CANDIDATES = 8;
+const MAX_PAN115_ENRICH_MULTI_SEASON_CANDIDATES = 12;
+const MAX_SEARCH_KEYWORDS = 5;
+const KEYWORD_RECALL_CONCURRENCY = 4;
 const PAN115_ENRICH_CONCURRENCY = 4;
 
 function shouldReplaceTitleWithShareTitle(currentTitle: string, shareTitle: string): boolean {
@@ -32,6 +49,9 @@ function shouldReplaceTitleWithShareTitle(currentTitle: string, shareTitle: stri
   const next = shareTitle.trim();
   if (!next) return false;
   if (/^(?:名称|资源名称|片名|标题)\s*[:：]/i.test(cur)) return true;
+  if (parseSeriesInfo(next).seasons.length > 0 && parseSeriesInfo(cur).seasons.length === 0) {
+    return true;
+  }
   return next.length > cur.length + 4;
 }
 
@@ -102,11 +122,12 @@ export class SearchAggregator {
   private async enrichPan115Candidates(
     candidates: ResourceCandidate[],
     preferredResolution?: string,
-    requiresMetadataConfirmation = false
+    requiresMetadataConfirmation = false,
+    maxEnrichCandidates = MAX_PAN115_ENRICH_CANDIDATES
   ): Promise<{ candidates: ResourceCandidate[]; deadCount: number }> {
     const toInspect = candidates
       .filter((c) => c.sourceType === "pan115")
-      .slice(0, MAX_PAN115_ENRICH_CANDIDATES);
+      .slice(0, maxEnrichCandidates);
 
     if (toInspect.length === 0) {
       return { candidates, deadCount: 0 };
@@ -136,9 +157,24 @@ export class SearchAggregator {
       let bonus = 0;
 
       if (info.shareTitle && shouldReplaceTitleWithShareTitle(updated.title, info.shareTitle)) {
+        const isShorterSeasonOverride =
+          info.shareTitle.trim().length <= updated.title.trim().length + 4 &&
+          !/^(?:名称|资源名称|片名|标题)\s*[:：]/i.test(updated.title.trim());
         updated.title = info.shareTitle;
-        updated.resolutionTags = extractResolutionTags(updated.title);
-        updated.subtitleTags = extractSubtitleTags(updated.title);
+        const extractedRes = extractResolutionTags(updated.title);
+        const extractedSub = extractSubtitleTags(updated.title);
+        updated.resolutionTags =
+          isShorterSeasonOverride && extractedRes.length === 0
+            ? Array.from(prevRes)
+            : isShorterSeasonOverride
+              ? Array.from(new Set([...prevRes, ...extractedRes]))
+              : extractedRes;
+        updated.subtitleTags =
+          isShorterSeasonOverride && extractedSub.length === 0
+            ? Array.from(prevSub)
+            : isShorterSeasonOverride
+              ? Array.from(new Set([...prevSub, ...extractedSub]))
+              : extractedSub;
 
         // Award incremental tag bonuses ONLY for newly discovered tags (never double-count!)
         if (
@@ -228,56 +264,143 @@ export class SearchAggregator {
         metadata: MediaMetadata | null,
         intent: MediaIntent
       ) => ReadonlyMap<number, RememberedFolderHint>;
+      lookupAllRememberedFolders?: (
+        metadata: MediaMetadata | null,
+        intent: MediaIntent
+      ) => RememberedFolderSummary[];
       defaultRootLabel?: string;
     }
   ): Promise<SearchAggregationResult> {
-    const resolved = await this.metadataService.resolve(options.query, {
+    const canonicalTrimmed = options.canonicalTitle?.trim();
+    const metadataQuery = canonicalTrimmed || options.query;
+    const resolved = await this.metadataService.resolve(metadataQuery, {
       mediaType: options.mediaType,
       year: options.year,
       season: options.season,
       includeNiche: options.allowNiche
     });
 
-    const intent = {
+    // When canonicalTitle differs from raw query, preserve constraints (episodeFrom/To, seasonFrom/To, resolution, year) parsed from raw query!
+    const rawQueryIntent =
+      canonicalTrimmed && canonicalTrimmed !== options.query.trim()
+        ? parseMediaIntent(options.query)
+        : undefined;
+
+    const intent: MediaIntent = {
       ...resolved.intent,
-      preferredResolution: options.preferredResolution ?? resolved.intent.preferredResolution
+      rawQuery: options.query,
+      mediaType:
+        options.mediaType ??
+        (rawQueryIntent && rawQueryIntent.mediaType !== "unknown" && resolved.intent.mediaType === "unknown"
+          ? rawQueryIntent.mediaType
+          : resolved.intent.mediaType),
+      year: options.year ?? resolved.intent.year ?? rawQueryIntent?.year,
+      season: options.season ?? resolved.intent.season ?? rawQueryIntent?.season,
+      seasonFrom: options.seasonFrom ?? resolved.intent.seasonFrom ?? rawQueryIntent?.seasonFrom,
+      seasonTo: options.seasonTo ?? resolved.intent.seasonTo ?? rawQueryIntent?.seasonTo,
+      episode: resolved.intent.episode ?? rawQueryIntent?.episode,
+      episodeFrom: options.episodeFrom ?? resolved.intent.episodeFrom ?? rawQueryIntent?.episodeFrom,
+      episodeTo: options.episodeTo ?? resolved.intent.episodeTo ?? rawQueryIntent?.episodeTo,
+      preferredResolution:
+        options.preferredResolution ??
+        resolved.intent.preferredResolution ??
+        rawQueryIntent?.preferredResolution,
+      preferredSubtitle: resolved.intent.preferredSubtitle ?? rawQueryIntent?.preferredSubtitle
     };
 
-    const keywords = Array.from(
-      new Set(
-        [
-          resolved.primary?.title,
-          resolved.primary?.originalTitle,
-          intent.cleanedTitle
-        ].filter((k): k is string => Boolean(k && k.trim().length > 0))
-      )
-    );
+    const explicitKeywords = (options.searchKeywords ?? [])
+      .map((k) => k.trim())
+      .filter(Boolean);
+    const recallKeywords =
+      explicitKeywords.length > 0
+        ? Array.from(new Set(explicitKeywords)).slice(0, MAX_SEARCH_KEYWORDS)
+        : Array.from(
+            new Set(
+              [
+                resolved.primary?.title,
+                resolved.primary?.originalTitle,
+                options.canonicalTitle,
+                intent.cleanedTitle
+              ].filter((k): k is string => Boolean(k && k.trim().length > 0))
+            )
+          ).slice(0, MAX_SEARCH_KEYWORDS);
 
     const providerErrors: Array<{ provider: string; message: string }> = [];
-    const settled = await Promise.allSettled(
-      this.providers.map(async (provider) => {
-        try {
-          return await provider.search(keywords);
-        } catch (err) {
-          providerErrors.push({
-            provider: provider.name,
-            message: (err as Error).message
-          });
-          return [];
-        }
-      })
-    );
+    let rawItems: RawProviderItem[] = [];
 
-    const rawItems = settled.flatMap((res) => (res.status === "fulfilled" ? res.value : []));
+    if (explicitKeywords.length > 0) {
+      // Run per-keyword provider searches concurrently with bounded concurrency = 4 and per-keyword error isolation
+      const tasks: Array<{ provider: SearchProvider; keyword: string }> = [];
+      for (const kw of recallKeywords) {
+        for (const provider of this.providers) {
+          tasks.push({ provider, keyword: kw });
+        }
+      }
+      for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
+        const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
+        const settled = await Promise.allSettled(
+          batch.map(async ({ provider, keyword }) => {
+            try {
+              return await provider.search([keyword]);
+            } catch (err) {
+              providerErrors.push({
+                provider: `${provider.name}(${keyword})`,
+                message: (err as Error).message
+              });
+              return [];
+            }
+          })
+        );
+        for (const res of settled) {
+          if (res.status === "fulfilled") {
+            rawItems.push(...res.value);
+          }
+        }
+      }
+    } else {
+      const settled = await Promise.allSettled(
+        this.providers.map(async (provider) => {
+          try {
+            return await provider.search(recallKeywords);
+          } catch (err) {
+            providerErrors.push({
+              provider: provider.name,
+              message: (err as Error).message
+            });
+            return [];
+          }
+        })
+      );
+      rawItems = settled.flatMap((res) => (res.status === "fulfilled" ? res.value : []));
+    }
+
     const usedDemoMode = this.providers.length > 0 && this.providers.every((p) => Boolean(p.isDemo));
     const requestedMax = options.maxResults ?? 15;
     const shouldEnrich = !usedDemoMode && (await this.canRunPan115Enrichment());
+    const isMultiSeasonRecall =
+      (explicitKeywords.length > 0 && recallKeywords.length > 1) ||
+      intent.seasonFrom !== undefined ||
+      intent.seasonTo !== undefined;
+    const enrichCap = isMultiSeasonRecall
+      ? MAX_PAN115_ENRICH_MULTI_SEASON_CANDIDATES
+      : MAX_PAN115_ENRICH_CANDIDATES;
 
-    const preLimit = shouldEnrich ? Math.min(30, requestedMax + 6) : requestedMax;
+    const preLimit = shouldEnrich
+      ? Math.min(30, requestedMax + (isMultiSeasonRecall ? 10 : 6))
+      : requestedMax;
+
+    const extraReferenceTitles = Array.from(
+      new Set(
+        [options.canonicalTitle, ...(options.aliases ?? [])]
+          .map((s) => s?.trim())
+          .filter((s): s is string => Boolean(s && s.length > 0))
+      )
+    );
 
     const filtered = filterAndRankCandidates(rawItems, {
       intent,
       metadata: resolved.primary,
+      extraReferenceTitles,
       sourceFilter: options.sourceFilter,
       maxResults: preLimit
     });
@@ -289,7 +412,8 @@ export class SearchAggregator {
       const enriched = await this.enrichPan115Candidates(
         candidates,
         intent.preferredResolution,
-        Boolean(resolved.primary?.requiresManualConfirmation)
+        Boolean(resolved.primary?.requiresManualConfirmation),
+        enrichCap
       );
       filteredOutCount += enriched.deadCount;
       const sliced = enriched.candidates.slice(0, requestedMax);
@@ -297,14 +421,47 @@ export class SearchAggregator {
       candidates = sliced.map((c, idx) => ({ ...c, index: idx + 1 }));
     }
 
+    // Attach inferredSeasons & seasonConfidence to every candidate after enrichment
+    candidates = candidates.map((c) => {
+      const info = parseSeriesInfo(
+        c.title,
+        c.fileNames,
+        Boolean(
+          c.fileListTruncated ||
+            (typeof c.fileCount === "number" && c.fileNames && c.fileCount > c.fileNames.length)
+        )
+      );
+      const signal = classifyCandidateSeasonSignal(c, info);
+      return {
+        ...c,
+        inferredSeasons: signal.inferredSeasons,
+        seasonConfidence: signal.seasonConfidence
+      };
+    });
+
     const rememberedFolders =
       runtimeContext?.rememberedFolders ??
       runtimeContext?.lookupRememberedFolders?.(resolved.primary, intent);
 
+    const rememberedFolderSummaries: RememberedFolderSummary[] =
+      runtimeContext?.lookupAllRememberedFolders?.(resolved.primary, intent) ??
+      (rememberedFolders
+        ? Array.from(rememberedFolders.entries()).map(([seasonNumber, hint]) => ({
+            seasonNumber,
+            folderKind: seasonNumber >= 1 ? "season" : "bundle",
+            targetCid: hint.targetCid,
+            folderPath: hint.folderPath,
+            relativeFolderPath: hint.relativeFolderPath,
+            transferredEpisodes: hint.transferredEpisodes
+          }))
+        : []);
+
     const seasonGroups = buildSeasonPacks({
-      seriesTitle: resolved.primary?.title ?? intent.cleanedTitle,
+      seriesTitle: resolved.primary?.title ?? options.canonicalTitle ?? intent.cleanedTitle,
       mediaType: resolved.primary?.mediaType ?? intent.mediaType,
       requestedSeason: options.season ?? intent.season,
+      seasonFrom: intent.seasonFrom,
+      seasonTo: intent.seasonTo,
       episodeFrom: options.episodeFrom ?? intent.episodeFrom,
       episodeTo: options.episodeTo ?? intent.episodeTo,
       rememberedFolders,
@@ -317,6 +474,8 @@ export class SearchAggregator {
       intent,
       metadata: resolved.primary,
       metadataWarnings: resolved.warnings,
+      searchedKeywords: recallKeywords,
+      rememberedFolders: rememberedFolderSummaries.length > 0 ? rememberedFolderSummaries : undefined,
       candidates,
       seasonGroups,
       totalRawCount: rawItems.length,
