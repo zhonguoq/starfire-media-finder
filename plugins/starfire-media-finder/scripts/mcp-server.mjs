@@ -27105,7 +27105,7 @@ function sanitizeEnabledPlugins(raw) {
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version2 = (env.BANGUMI_APP_VERSION || "1.1.0").trim();
+  const version2 = (env.BANGUMI_APP_VERSION || "1.2.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version2} (${appUrl})`;
 }
@@ -30575,7 +30575,7 @@ function renderResultsCardHtml(initialPayload) {
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.1.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.2.0" },
         appCapabilities: {}
       });
 
@@ -30876,7 +30876,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
   }
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.1.0"
+    version: "1.2.0"
   });
   server.resource(
     "media-results-card",

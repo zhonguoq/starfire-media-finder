@@ -764,7 +764,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.1.0" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.2.0" },
         appCapabilities: {}
       });
 

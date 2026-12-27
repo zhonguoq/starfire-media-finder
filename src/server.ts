@@ -409,7 +409,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.1.0"
+    version: "1.2.0"
   });
 
   // Register MCP App interactive HTML resource (io.modelcontextprotocol/ui)

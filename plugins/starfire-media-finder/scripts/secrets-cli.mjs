@@ -90,7 +90,7 @@ function sanitizeEnabledPlugins(raw) {
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version = (env.BANGUMI_APP_VERSION || "1.1.0").trim();
+  const version = (env.BANGUMI_APP_VERSION || "1.2.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version} (${appUrl})`;
 }

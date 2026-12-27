@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "evidence-dev-kit",
   "displayName": "Evidence-Driven Plugin Dev Kit",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Reusable Antigravity development & verification harness for building plugin bundles: enforces Spec+RTM, PreToolUse safety gates, Stop verification gates, clean-room sandbox install tests, and read-only @verifier cross-audits.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
