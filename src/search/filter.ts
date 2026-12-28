@@ -8,6 +8,7 @@ import type {
   RiskLevel
 } from "../types.js";
 import { detectSourceType } from "./pansou.js";
+import { parseSeriesInfo } from "./series.js";
 
 const SUSPICIOUS_EXTENSIONS = /\.(?:exe|bat|cmd|msi|scr|vbs|js|ps1|apk|dmg|pkg|lnk)\b/i;
 const SUSPICIOUS_SHORTENERS = /https?:\/\/(?:bit\.ly|t\.cn|tinyurl\.com|url\.cn|dwz\.cn)\//i;
@@ -57,10 +58,21 @@ export function extractSubtitleTags(title: string): string[] {
   return Array.from(new Set(tags));
 }
 
+function normalizeForComparison(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[._:：\-/]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function tokenize(text: string): string[] {
-  // Separate CJK runs from ASCII alphanumeric/digit runs so "沙丘2" -> ["沙丘", "2"] and "沙丘2021" -> ["沙丘", "2021"]
+  // Strip apostrophes first so "Gabby's" and "Gabbys" normalize identically;
+  // separate CJK runs from ASCII alphanumeric/digit runs so "沙丘2" -> ["沙丘", "2"] and "沙丘2021" -> ["沙丘", "2021"]
   const separated = text
     .toLowerCase()
+    .replace(/['’`]/g, "")
     .replace(/([\u4e00-\u9fff])([a-z0-9])/gi, "$1 $2")
     .replace(/([a-z0-9])([\u4e00-\u9fff])/gi, "$1 $2");
   const normalized = separated.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -118,6 +130,7 @@ export function extractSizeFromTitle(title: string): { sizeBytes: number; sizeLa
 
 export function computeTitleSimilarity(candidateTitle: string, referenceTitles: string[]): number {
   const candLower = candidateTitle.toLowerCase();
+  const candNorm = normalizeForComparison(candidateTitle);
   const candTokens = new Set(tokenize(candidateTitle));
   if (candTokens.size === 0) return 0;
 
@@ -126,7 +139,11 @@ export function computeTitleSimilarity(candidateTitle: string, referenceTitles: 
     const refTrim = ref.trim();
     if (!refTrim) continue;
     const refLower = refTrim.toLowerCase();
-    if (containsWithDigitBoundary(candLower, refLower)) {
+    const refNorm = normalizeForComparison(refTrim);
+    if (
+      containsWithDigitBoundary(candLower, refLower) ||
+      (refNorm.length > 0 && containsWithDigitBoundary(candNorm, refNorm))
+    ) {
       best = Math.max(best, 1.0);
       continue;
     }
@@ -220,6 +237,10 @@ function dedupCandidateScore(item: RawProviderItem, similarityScore: number, min
 }
 
 function mergeRawProviderItems(winner: RawProviderItem, loser: RawProviderItem): RawProviderItem {
+  const maxSeeders =
+    winner.seeders !== undefined && loser.seeders !== undefined
+      ? Math.max(winner.seeders, loser.seeders)
+      : (winner.seeders ?? loser.seeders);
   return {
     ...winner,
     extractCode: winner.extractCode ?? loser.extractCode,
@@ -227,7 +248,8 @@ function mergeRawProviderItems(winner: RawProviderItem, loser: RawProviderItem):
     sizeLabel: winner.sizeLabel ?? loser.sizeLabel,
     fileCount: winner.fileCount ?? loser.fileCount,
     fileNames:
-      winner.fileNames && winner.fileNames.length > 0 ? winner.fileNames : loser.fileNames
+      winner.fileNames && winner.fileNames.length > 0 ? winner.fileNames : loser.fileNames,
+    seeders: maxSeeders
   };
 }
 
@@ -353,6 +375,35 @@ export function filterAndRankCandidates(
     if (riskLevel === "high") rankScore -= 40;
     else if (riskLevel === "medium") rankScore -= 5;
 
+    // Seeder health scoring for BT/magnet candidates
+    if (typeof item.seeders === "number") {
+      if (item.seeders >= 20) rankScore += 6;
+      else if (item.seeders >= 5) rankScore += 3;
+      else if (item.seeders >= 1) rankScore += 1;
+      else rankScore -= 4;
+    }
+
+    // Season-range alignment bonus/penalty when user asks for specific season(s)
+    const targetSeasonFrom = options.intent.seasonFrom ?? options.intent.season;
+    const targetSeasonTo = options.intent.seasonTo ?? options.intent.season;
+    const seriesInfo =
+      targetSeasonFrom !== undefined || targetSeasonTo !== undefined
+        ? parseSeriesInfo(item.title, item.fileNames)
+        : undefined;
+    if (seriesInfo && seriesInfo.seasons.length > 0) {
+      const lo = targetSeasonFrom ?? 1;
+      const hi = targetSeasonTo ?? 30;
+      const hasInRange = seriesInfo.seasons.some((s) => s >= lo && s <= hi);
+      if (hasInRange) {
+        rankScore += 14;
+        if (seriesInfo.isFullSeason) {
+          rankScore += 10;
+        }
+      } else {
+        rankScore -= 25;
+      }
+    }
+
     const recommendedChannel: ResourceCandidate["recommendedChannel"] =
       sourceType === "pan115" || sourceType === "magnet" || sourceType === "ed2k"
         ? "115"
@@ -376,6 +427,7 @@ export function filterAndRankCandidates(
         item.fileNames && item.fileNames.length > 0
           ? item.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30)
           : undefined,
+      seeders: item.seeders,
       resolutionTags,
       subtitleTags,
       similarityScore,
@@ -391,10 +443,70 @@ export function filterAndRankCandidates(
 
   kept.sort((a, b) => b.rankScore - a.rankScore);
 
-  const sliced = kept.slice(0, maxResults);
-  filteredOutCount += Math.max(0, kept.length - sliced.length);
+  let selected: Array<Omit<ResourceCandidate, "index">>;
+  const rangeFrom = options.intent.seasonFrom;
+  const rangeTo = options.intent.seasonTo;
+  if (
+    rangeFrom !== undefined &&
+    rangeTo !== undefined &&
+    rangeTo > rangeFrom &&
+    kept.length > maxResults
+  ) {
+    // Round-robin per-season diversity selection so newer/high-seeder seasons never crowd out earlier requested seasons
+    const selectedIds = new Set<string>();
+    const chosen: Array<Omit<ResourceCandidate, "index">> = [];
+    const buckets = new Map<number, Array<Omit<ResourceCandidate, "index">>>();
+    for (let s = rangeFrom; s <= rangeTo; s += 1) {
+      buckets.set(s, []);
+    }
+    for (const c of kept) {
+      const info = parseSeriesInfo(c.title, c.fileNames);
+      const inRange = info.seasons.filter((s) => s >= rangeFrom && s <= rangeTo);
+      if (inRange.length === 0) continue;
+      for (const s of inRange) {
+        buckets.get(s)?.push(c);
+      }
+    }
+    for (const list of buckets.values()) {
+      list.sort((a, b) => {
+        const aHigh = a.riskLevel === "high" ? 1 : 0;
+        const bHigh = b.riskLevel === "high" ? 1 : 0;
+        if (aHigh !== bHigh) return aHigh - bHigh;
+        const aFull = parseSeriesInfo(a.title, a.fileNames).isFullSeason ? 1 : 0;
+        const bFull = parseSeriesInfo(b.title, b.fileNames).isFullSeason ? 1 : 0;
+        if (aFull !== bFull) return bFull - aFull;
+        return b.rankScore - a.rankScore;
+      });
+    }
 
-  const candidates: ResourceCandidate[] = sliced.map((c, idx) => ({
+    let madeProgress = true;
+    while (chosen.length < maxResults && madeProgress) {
+      madeProgress = false;
+      for (let s = rangeFrom; s <= rangeTo && chosen.length < maxResults; s += 1) {
+        const list = buckets.get(s) ?? [];
+        const pick = list.find((item) => !selectedIds.has(item.id));
+        if (pick) {
+          selectedIds.add(pick.id);
+          chosen.push(pick);
+          madeProgress = true;
+        }
+      }
+    }
+    for (const c of kept) {
+      if (chosen.length >= maxResults) break;
+      if (!selectedIds.has(c.id)) {
+        selectedIds.add(c.id);
+        chosen.push(c);
+      }
+    }
+    selected = chosen.sort((a, b) => b.rankScore - a.rankScore);
+  } else {
+    selected = kept.slice(0, maxResults);
+  }
+
+  filteredOutCount += Math.max(0, kept.length - selected.length);
+
+  const candidates: ResourceCandidate[] = selected.map((c, idx) => ({
     ...c,
     index: idx + 1
   }));

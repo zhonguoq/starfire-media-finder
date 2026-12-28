@@ -28,9 +28,11 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
     const ratingStr = meta.rating !== undefined ? ` · ★ ${meta.rating}` : "";
     lines.push(`### 🎬 ${meta.title}${yearStr}${ratingStr}`);
     if (meta.originalTitle && meta.originalTitle !== meta.title) {
-      lines.push(`- **原名**: ${meta.originalTitle} · **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+      const imdbPart = meta.imdbId ? ` · **IMDB**: \`${meta.imdbId}\`` : "";
+      lines.push(`- **原名**: ${meta.originalTitle} · **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)${imdbPart}`);
     } else {
-      lines.push(`- **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+      const imdbPart = meta.imdbId ? ` · **IMDB**: \`${meta.imdbId}\`` : "";
+      lines.push(`- **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)${imdbPart}`);
     }
     if (meta.attribution) {
       lines.push(`- *${meta.attribution}*`);
@@ -43,6 +45,13 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
     lines.push(
       `- **并发检索词 (${result.searchedKeywords.length})**: ${result.searchedKeywords.map((k) => formatInlineCode(k, 80)).join(" · ")}`
     );
+  }
+
+  if (result.providerStats && result.providerStats.length > 0) {
+    const statText = result.providerStats
+      .map((s) => `${formatInlineCode(s.provider, 40)}(${s.rawCount})`)
+      .join(" · ");
+    lines.push(`- **来源召回**: ${statText}`);
   }
 
   if (result.rememberedFolders && result.rememberedFolders.length > 0) {
@@ -124,6 +133,8 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
 
   for (const c of result.candidates) {
     const tags = [...c.resolutionTags, ...c.subtitleTags].join(" / ") || "-";
+    const sizeText =
+      typeof c.seeders === "number" ? `${c.sizeLabel} · 🌱${c.seeders}` : c.sizeLabel;
     const riskBadge =
       c.riskLevel === "high" ? "🔴 高" : c.riskLevel === "medium" ? "🟡 需核对" : "🟢 低";
     const actionLabel =
@@ -135,7 +146,7 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
             ? `转存百度${c.extractCode ? ` (码:${c.extractCode})` : ""}`
             : "手动核对";
     lines.push(
-      `| ${c.index} | \`${c.sourceType}\` | ${escapeMarkdownCell(c.title)} | ${escapeMarkdownCell(tags)} | ${escapeMarkdownCell(c.sizeLabel)} | ${riskBadge} | ${escapeMarkdownCell(actionLabel)} |`
+      `| ${c.index} | \`${c.sourceType}\` | ${escapeMarkdownCell(c.title)} | ${escapeMarkdownCell(tags)} | ${escapeMarkdownCell(sizeText)} | ${riskBadge} | ${escapeMarkdownCell(actionLabel)} |`
     );
   }
 
@@ -153,8 +164,9 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
             .map((n) => formatInlineCode(n, 90))
             .join(", ")}`
         : "";
+    const safeUrl = Array.from(c.url, (ch) => (ch.charCodeAt(0) <= 32 || ch.charCodeAt(0) === 127 ? "" : ch)).join("");
     lines.push(
-      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}${confSuffix}${filePreview}`
+      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${safeUrl}${codeSuffix}${confSuffix}${filePreview}`
     );
   }
 
@@ -578,6 +590,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
         if (meta && meta.originalTitle && meta.originalTitle !== meta.title) subParts.push(meta.originalTitle);
         if (meta && meta.year) subParts.push(String(meta.year));
         if (meta && typeof meta.rating === "number") subParts.push("★ " + meta.rating);
+        if (meta && meta.imdbId) subParts.push("IMDB: " + meta.imdbId);
         if (meta && meta.provider) subParts.push("来源: " + meta.provider);
 
         const posterHtml = meta && meta.posterUrl
@@ -590,6 +603,15 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
 
         const demoBanner = data.usedDemoMode
           ? '<div class="banner">当前启用了演示模式（STARFIRE_PANSOU_MODE=demo）。移除该配置即可自动切换至内置按需 PanSou CLI（免 Docker）。</div>'
+          : '';
+
+        const statsBanner = Array.isArray(data.providerStats) && data.providerStats.length
+          ? '<div class="meta-sub" style="margin-bottom:4px;overflow-wrap:anywhere;">来源召回：' +
+              data.providerStats.map(function (s) {
+                return '<span class="tag-chip" style="margin-right:6px;margin-bottom:4px;display:inline-block;">' +
+                  escapeHtml(s.provider) + ': ' + escapeHtml(String(s.rawCount)) + '</span>';
+              }).join("") +
+            '</div>'
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];
@@ -692,6 +714,9 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
                     '<span class="source-tag">' + escapeHtml(c.sourceType) + '</span>' +
                     '<span class="risk-tag ' + riskClass + '">' + riskLabel + '</span>' +
                     '<span class="tag-chip">' + escapeHtml(c.sizeLabel) + '</span>' +
+                    (typeof c.seeders === "number"
+                      ? '<span class="tag-chip">🌱 ' + escapeHtml(String(c.seeders)) + '</span>'
+                      : '') +
                   '</div>' +
                   '<h3 class="item-title">' + escapeHtml(c.title) + '</h3>' +
                   '<div class="item-tags">' + chips + '</div>' +
@@ -717,6 +742,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
           '</section>' +
           metaWarnBanner +
           demoBanner +
+          statsBanner +
           '<div id="status-toast" class="status-toast"></div>' +
           seasonsHtml +
           listHtml;
@@ -810,7 +836,7 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.2.1" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.3.0" },
         appCapabilities: {}
       });
 

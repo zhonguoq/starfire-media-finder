@@ -268,4 +268,43 @@ describe("REQ-01: Metadata clients (TMDB, Bangumi, Niche)", () => {
     });
     await expect(ssrfNiche.search("test")).rejects.toThrow(/non-HTTPS|SSRF Guard/);
   });
+
+  it("REQ-23: TMDB enriches imdbId via /external_ids (TTL cached, fail-open) inside MetadataService.resolve()", async () => {
+    const store = new MemorySecretStore({ TMDB_API_KEY: "tmdb-key" });
+    let externalIdCalls = 0;
+    const tmdb = new TmdbClient({
+      secretStore: store,
+      fetchImpl: async (url) => {
+        if (url.includes("/search/tv")) {
+          return jsonResponse({
+            results: [{ id: 112640, name: "盖比的娃娃屋", original_name: "Gabby's Dollhouse", first_air_date: "2021-01-05" }]
+          });
+        }
+        if (url.includes("/tv/112640/external_ids")) {
+          externalIdCalls += 1;
+          return jsonResponse({ imdb_id: "tt9165438" });
+        }
+        return jsonResponse({}, 404);
+      }
+    });
+    const bgm = new BangumiClient({
+      userAgent: "starfire-dev/starfire-media-finder/1.0.0 (https://github.com/starfire-dev/media-seacher-starfire)",
+      secretStore: store,
+      fetchImpl: async () => jsonResponse({ data: [] })
+    });
+
+    const service = new MetadataService(tmdb, bgm);
+    const first = await service.resolve("盖比的娃娃屋第一到第八季");
+    expect(first.providerUsed).toBe("tmdb");
+    expect(first.primary?.imdbId).toBe("tt9165438");
+    expect(first.primary?.originalTitle).toBe("Gabby's Dollhouse");
+    expect(first.intent.seasonFrom).toBe(1);
+    expect(first.intent.seasonTo).toBe(8);
+    expect(externalIdCalls).toBe(1);
+
+    // Second call uses cached imdbId
+    const second = await service.resolve("盖比的娃娃屋第一到第八季");
+    expect(second.primary?.imdbId).toBe("tt9165438");
+    expect(externalIdCalls).toBe(1);
+  });
 });

@@ -16,8 +16,26 @@ function packPlugin(pluginRelDir) {
 
   rmSync(zipPath, { force: true });
 
-  // Package contents of plugin directory at zip root so `agy plugin validate <zip>` reads plugin.json directly
-  execFileSync("zip", ["-rq", zipPath, "."], { cwd: pluginAbsDir });
+  // Package contents of plugin directory at zip root so `agy plugin validate <zip>` reads plugin.json directly.
+  // Exclude repository/dev-only metadata (essential when packaging a git submodule such as kits/evidence-dev-kit).
+  execFileSync(
+    "zip",
+    [
+      "-rq",
+      zipPath,
+      ".",
+      "-x",
+      ".git",
+      ".git/*",
+      ".github/*",
+      "tests/*",
+      ".gitignore",
+      "package.json",
+      "dist-release/*",
+      "node_modules/*"
+    ],
+    { cwd: pluginAbsDir }
+  );
 
   // Validate the generated zip with official agy plugin validate --strict
   execFileSync("agy", ["plugin", "validate", zipPath, "--strict"], { stdio: "inherit" });

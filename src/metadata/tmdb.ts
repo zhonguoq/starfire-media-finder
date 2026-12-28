@@ -36,6 +36,7 @@ interface TmdbSearchResponse {
 
 export class TmdbClient {
   private readonly cache: TtlCache<MediaMetadata[]>;
+  private readonly imdbIdCache: TtlCache<string | null>;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
@@ -44,6 +45,7 @@ export class TmdbClient {
 
   constructor(private readonly options: TmdbClientOptions) {
     this.cache = new TtlCache<MediaMetadata[]>(options.cacheTtlMs ?? 15 * 60 * 1000);
+    this.imdbIdCache = new TtlCache<string | null>(options.cacheTtlMs ?? 15 * 60 * 1000);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 10_000;
     this.maxRetries = options.maxRetries ?? 3;
@@ -61,10 +63,14 @@ export class TmdbClient {
         response = await this.fetchImpl(url, {
           method: "GET",
           headers,
+          redirect: "error",
           signal: AbortSignal.timeout(this.timeoutMs)
         });
       } catch (err) {
         throw new Error(`TMDB API network error: ${formatNetworkError(err)}`);
+      }
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`TMDB API unexpected redirect (HTTP ${response.status}) blocked`);
       }
       if (response.status !== 429 || attempt >= this.maxRetries) {
         return response;
@@ -160,5 +166,52 @@ export class TmdbClient {
 
     this.cache.set(cacheKey, mapped);
     return mapped;
+  }
+
+  async fetchExternalImdbId(mediaType: "movie" | "tv", tmdbId: number): Promise<string | undefined> {
+    if (!Number.isInteger(tmdbId) || tmdbId <= 0) return undefined;
+    const cacheKey = `${mediaType}:${tmdbId}`;
+    const cached = this.imdbIdCache.get(cacheKey);
+    if (cached !== undefined) {
+      return cached ?? undefined;
+    }
+
+    const bearer = await this.options.secretStore.getSecret("TMDB_BEARER_TOKEN");
+    const apiKey = await this.options.secretStore.getSecret("TMDB_API_KEY");
+    if (!bearer && !apiKey) {
+      return undefined;
+    }
+
+    const url = new URL(`${this.baseUrl}/${mediaType}/${tmdbId}/external_ids`);
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
+    } else if (apiKey) {
+      url.searchParams.set("api_key", apiKey);
+    }
+
+    try {
+      const res = await this.fetchWithBackoff(url.toString(), headers);
+      if (!res.ok) {
+        return undefined;
+      }
+      const payload = (await res.json()) as { imdb_id?: unknown };
+      const rawImdb = typeof payload?.imdb_id === "string" ? payload.imdb_id.trim() : "";
+      const valid = /^tt\d{5,12}$/i.test(rawImdb) ? rawImdb.toLowerCase() : null;
+      this.imdbIdCache.set(cacheKey, valid);
+      return valid ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async enrichImdbId(meta: MediaMetadata): Promise<MediaMetadata> {
+    if (meta.imdbId) return meta;
+    const match = meta.externalId.match(/^tmdb:(movie|tv):(\d+)$/);
+    if (!match?.[1] || !match[2]) return meta;
+    const mediaType = match[1] as "movie" | "tv";
+    const tmdbId = Number(match[2]);
+    const imdbId = await this.fetchExternalImdbId(mediaType, tmdbId);
+    return imdbId ? { ...meta, imdbId } : meta;
   }
 }

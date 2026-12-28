@@ -4,6 +4,7 @@ import type { MetadataService } from "../metadata/service.js";
 import type {
   MediaIntent,
   MediaMetadata,
+  ProviderRecallStat,
   RawProviderItem,
   RememberedFolderSummary,
   ResourceCandidate,
@@ -18,7 +19,12 @@ import {
   filterAndRankCandidates,
   formatBytes
 } from "./filter.js";
-import type { SearchProvider } from "./pansou.js";
+import {
+  mapSourceFilterToPanSouCloudTypes,
+  normalizeSearchKeyword,
+  type SearchProvider,
+  type SearchProviderContext
+} from "./pansou.js";
 import {
   buildSeasonPacks,
   classifyCandidateSeasonSignal,
@@ -326,56 +332,99 @@ export class SearchAggregator {
           ).slice(0, MAX_SEARCH_KEYWORDS);
 
     const providerErrors: Array<{ provider: string; message: string }> = [];
+    const failedProviderNames = new Set<string>();
+    const providerStatsMap = new Map<string, number>();
+    const addProviderStat = (name: string, count: number) => {
+      providerStatsMap.set(name, (providerStatsMap.get(name) ?? 0) + count);
+    };
     let rawItems: RawProviderItem[] = [];
 
-    if (explicitKeywords.length > 0) {
-      // Run per-keyword provider searches concurrently with bounded concurrency = 4 and per-keyword error isolation
-      const tasks: Array<{ provider: SearchProvider; keyword: string }> = [];
-      for (const kw of recallKeywords) {
-        for (const provider of this.providers) {
-          tasks.push({ provider, keyword: kw });
-        }
+    const sourceFilterSet =
+      options.sourceFilter && options.sourceFilter.length > 0
+        ? new Set(options.sourceFilter)
+        : null;
+
+    const activeProviders = this.providers.filter((provider) => {
+      if (!sourceFilterSet || !provider.producedSourceTypes || provider.producedSourceTypes.length === 0) {
+        return true;
       }
-      for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
-        const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
-        const settled = await Promise.allSettled(
-          batch.map(async ({ provider, keyword }) => {
-            try {
-              return await provider.search([keyword]);
-            } catch (err) {
-              providerErrors.push({
-                provider: `${provider.name}(${keyword})`,
-                message: (err as Error).message
-              });
-              return [];
-            }
-          })
-        );
-        for (const res of settled) {
-          if (res.status === "fulfilled") {
-            rawItems.push(...res.value);
-          }
+      return provider.producedSourceTypes.some((t) => sourceFilterSet.has(t));
+    });
+
+    const providerContext: SearchProviderContext = {
+      imdbId: resolved.primary?.imdbId,
+      mediaType: resolved.primary?.mediaType ?? intent.mediaType,
+      year: intent.year ?? resolved.primary?.year,
+      season: intent.season,
+      seasonFrom: intent.seasonFrom,
+      seasonTo: intent.seasonTo,
+      canonicalTitle: options.canonicalTitle ?? resolved.primary?.title,
+      originalTitle: resolved.primary?.originalTitle,
+      aliases: Array.from(
+        new Set(
+          [
+            ...(options.aliases ?? []),
+            ...(resolved.primary?.aliases ?? [])
+          ].filter((s): s is string => Boolean(s && s.trim().length > 0))
+        )
+      ),
+      cloudTypes: mapSourceFilterToPanSouCloudTypes(options.sourceFilter),
+      forceRefresh: options.forceRefresh
+    };
+
+    const singleContextProviders = activeProviders.filter((p) => p.queryMode === "single-context");
+    const keywordProviders = activeProviders.filter((p) => p.queryMode !== "single-context");
+
+    const tasks: Array<{ provider: SearchProvider; keywords: string[]; label: string }> = [];
+    if (explicitKeywords.length > 0) {
+      for (const kw of recallKeywords) {
+        for (const provider of keywordProviders) {
+          tasks.push({ provider, keywords: [kw], label: `${provider.name}(${kw})` });
         }
       }
     } else {
+      for (const provider of keywordProviders) {
+        tasks.push({ provider, keywords: recallKeywords, label: provider.name });
+      }
+    }
+    for (const provider of singleContextProviders) {
+      tasks.push({ provider, keywords: recallKeywords, label: provider.name });
+    }
+
+    for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
+      const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
       const settled = await Promise.allSettled(
-        this.providers.map(async (provider) => {
+        batch.map(async ({ provider, keywords, label }) => {
           try {
-            return await provider.search(recallKeywords);
+            const items = await provider.search(keywords, providerContext);
+            addProviderStat(provider.name, items.length);
+            return items;
           } catch (err) {
+            addProviderStat(provider.name, 0);
+            failedProviderNames.add(provider.name);
             providerErrors.push({
-              provider: provider.name,
+              provider: label,
               message: (err as Error).message
             });
             return [];
           }
         })
       );
-      rawItems = settled.flatMap((res) => (res.status === "fulfilled" ? res.value : []));
+      for (const res of settled) {
+        if (res.status === "fulfilled") {
+          rawItems.push(...res.value);
+        }
+      }
     }
 
-    const usedDemoMode = this.providers.length > 0 && this.providers.every((p) => Boolean(p.isDemo));
-    const requestedMax = options.maxResults ?? 15;
+    const usedDemoMode = activeProviders.length > 0 && activeProviders.every((p) => Boolean(p.isDemo));
+    const defaultMaxResults =
+      intent.seasonFrom !== undefined &&
+      intent.seasonTo !== undefined &&
+      intent.seasonTo - intent.seasonFrom >= 2
+        ? Math.min(40, Math.max(20, (intent.seasonTo - intent.seasonFrom + 1) * 3))
+        : 15;
+    const requestedMax = options.maxResults ?? defaultMaxResults;
     const shouldEnrich = !usedDemoMode && (await this.canRunPan115Enrichment());
     const isMultiSeasonRecall =
       (explicitKeywords.length > 0 && recallKeywords.length > 1) ||
@@ -386,24 +435,86 @@ export class SearchAggregator {
       : MAX_PAN115_ENRICH_CANDIDATES;
 
     const preLimit = shouldEnrich
-      ? Math.min(30, requestedMax + (isMultiSeasonRecall ? 10 : 6))
+      ? Math.min(50, requestedMax + (isMultiSeasonRecall ? 10 : 6))
       : requestedMax;
+
+    const apostropheVariants = [resolved.primary?.originalTitle, options.canonicalTitle]
+      .filter((s): s is string => Boolean(s && s.trim().length > 0))
+      .map((s) => normalizeSearchKeyword(s));
 
     const extraReferenceTitles = Array.from(
       new Set(
-        [options.canonicalTitle, ...(options.aliases ?? [])]
+        [options.canonicalTitle, ...(options.aliases ?? []), ...apostropheVariants]
           .map((s) => s?.trim())
           .filter((s): s is string => Boolean(s && s.length > 0))
       )
     );
 
-    const filtered = filterAndRankCandidates(rawItems, {
+    let filtered = filterAndRankCandidates(rawItems, {
       intent,
       metadata: resolved.primary,
       extraReferenceTitles,
       sourceFilter: options.sourceFilter,
       maxResults: preLimit
     });
+
+    // Low-hit automatic fallback recall: when non-demo first pass yields < 3 candidates,
+    // retry healthy keyword providers once with forceRefresh + cleaned English title (if distinct).
+    const retryableKeywordProviders = keywordProviders.filter(
+      (p) => !failedProviderNames.has(p.name)
+    );
+    if (
+      !usedDemoMode &&
+      !options.forceRefresh &&
+      filtered.candidates.length < 3 &&
+      retryableKeywordProviders.length > 0
+    ) {
+      const cleanedOriginal = resolved.primary?.originalTitle
+        ? normalizeSearchKeyword(resolved.primary.originalTitle)
+        : "";
+      const fallbackKeywords = Array.from(
+        new Set(
+          [cleanedOriginal, recallKeywords[0]].filter((k): k is string => Boolean(k && k.length > 0))
+        )
+      ).slice(0, 2);
+
+      if (fallbackKeywords.length > 0) {
+        const retryContext: SearchProviderContext = {
+          ...providerContext,
+          forceRefresh: true
+        };
+        const retrySettled = await Promise.allSettled(
+          retryableKeywordProviders.map(async (provider) => {
+            try {
+              const items = await provider.search(fallbackKeywords, retryContext);
+              addProviderStat(provider.name, items.length);
+              return items;
+            } catch (err) {
+              providerErrors.push({
+                provider: `${provider.name}(retry)`,
+                message: (err as Error).message
+              });
+              return [];
+            }
+          })
+        );
+        const retryItems = retrySettled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+        if (retryItems.length > 0) {
+          rawItems = [...rawItems, ...retryItems];
+          filtered = filterAndRankCandidates(rawItems, {
+            intent,
+            metadata: resolved.primary,
+            extraReferenceTitles,
+            sourceFilter: options.sourceFilter,
+            maxResults: preLimit
+          });
+        }
+      }
+    }
+
+    const providerStats: ProviderRecallStat[] = Array.from(providerStatsMap.entries()).map(
+      ([provider, rawCount]) => ({ provider, rawCount })
+    );
 
     let candidates = filtered.candidates;
     let filteredOutCount = filtered.filteredOutCount;
@@ -480,6 +591,7 @@ export class SearchAggregator {
       seasonGroups,
       totalRawCount: rawItems.length,
       filteredOutCount,
+      providerStats: providerStats.length > 0 ? providerStats : undefined,
       providerErrors,
       usedDemoMode
     };

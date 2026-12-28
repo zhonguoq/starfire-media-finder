@@ -16,6 +16,7 @@ import { TmdbClient, type FetchLike } from "./metadata/tmdb.js";
 import { SearchAggregator } from "./search/aggregator.js";
 import { assessCandidateRisk, normalizeUrlForDedup } from "./search/filter.js";
 import { ManagedPanSouProvider, ManagedPanSouRunner } from "./search/managed-pansou.js";
+import { createDirectMagnetProviders } from "./search/magnet-providers.js";
 import { DemoFixtureProvider, detectSourceType, PanSouProvider, type SearchProvider } from "./search/pansou.js";
 import {
   buildDisplayFolderPath,
@@ -131,6 +132,11 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         })
       );
     }
+    if (cfg.enableDirectMagnetProviders) {
+      configured.push(
+        ...createDirectMagnetProviders(fetchImpl, Math.min(cfg.httpTimeoutMs, 10_000))
+      );
+    }
     return configured.length > 0 ? configured : [new DemoFixtureProvider()];
   }
 
@@ -154,7 +160,11 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
       pansouTimeoutMs: fileCfg.pansouTimeoutMs ?? deps.config.pansouTimeoutMs,
       pansouIdleTtlMs: fileCfg.pansouIdleTtlMs ?? deps.config.pansouIdleTtlMs,
       pansouEnabledPlugins: fileCfg.pansouEnabledPlugins ?? deps.config.pansouEnabledPlugins,
+      pansouChannels: fileCfg.pansouChannels ?? deps.config.pansouChannels,
       pansouProxy: fileCfg.pansouProxy ?? deps.config.pansouProxy,
+      defaultSourceFilter: fileCfg.defaultSourceFilter ?? deps.config.defaultSourceFilter,
+      enableDirectMagnetProviders:
+        fileCfg.enableDirectMagnetProviders ?? deps.config.enableDirectMagnetProviders,
       customSearchProviders: fileCfg.customSearchProviders ?? deps.config.customSearchProviders,
       pan115DefaultCid: mergedCid,
       pan115RootConfigured: mergedConfigured,
@@ -420,7 +430,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.2.1"
+    version: "1.3.0"
   });
 
   // Register MCP App interactive HTML resource (io.modelcontextprotocol/ui)
@@ -543,12 +553,20 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         ),
       preferredResolution: z.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: z.array(z.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
-      maxResults: z.number().int().min(1).max(30).optional(),
+      maxResults: z.number().int().min(1).max(50).optional(),
+      forceRefresh: z
+        .boolean()
+        .optional()
+        .describe("Force bypassing provider cache for fresh recall."),
       allowNiche: z.boolean().optional()
     },
     async (args) => {
       try {
         const activeCfg = getActiveConfig();
+        const effectiveArgs = {
+          ...args,
+          sourceFilter: args.sourceFilter ?? activeCfg.defaultSourceFilter
+        };
         const activeAggregator =
           deps.config || deps.providers
             ? searchAggregator
@@ -567,7 +585,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             ...(metadata?.aliases ?? [])
           ]
         });
-        const result = await activeAggregator.search(args, {
+        const result = await activeAggregator.search(effectiveArgs, {
           lookupRememberedFolders: (metadata, intent) =>
             seriesFolderStore.findAllForSeries(buildLookup(metadata, intent)),
           lookupAllRememberedFolders: (metadata, intent) =>
@@ -2357,6 +2375,10 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           pansouBaseUrl: activeCfg.pansouBaseUrl ?? null,
           usingDemoMode: activeCfg.pansouMode === "demo",
           managedPanSou: managedPanSouRunner.getStatus(activeCfg),
+          directMagnetProvidersEnabled:
+            activeCfg.pansouMode !== "demo" && activeCfg.enableDirectMagnetProviders,
+          defaultSourceFilter: activeCfg.defaultSourceFilter ?? null,
+          pansouChannelsCount: activeCfg.pansouChannels?.length ?? 0,
           nicheProviderEnabled: config.enableNicheProvider,
           bangumiUserAgent: config.bangumiUserAgent
         },

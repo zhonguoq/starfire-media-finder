@@ -21,7 +21,12 @@ import type { FetchLike } from "../metadata/tmdb.js";
 import { redactString } from "../security/redactor.js";
 import { assertSafeOutboundUrl } from "../security/ssrf.js";
 import type { RawProviderItem } from "../types.js";
-import { parsePanSouResponse, type SearchProvider } from "./pansou.js";
+import {
+  parsePanSouResponse,
+  selectPanSouKeywords,
+  type SearchProvider,
+  type SearchProviderContext
+} from "./pansou.js";
 
 export const DEFAULT_PANSOU_RELEASE_REPO = "zhonguoq/starfire-media-finder";
 export const DEFAULT_PANSOU_RELEASE_TAG = "pansou-bin-latest";
@@ -655,6 +660,7 @@ export function buildPanSouChildEnv(options: {
   port: number;
   cacheDir: string;
   enabledPlugins?: string[];
+  channels?: string[];
   proxyUrl?: string;
   baseEnv?: NodeJS.ProcessEnv;
 }): NodeJS.ProcessEnv {
@@ -682,7 +688,12 @@ export function buildPanSouChildEnv(options: {
   childEnv.CACHE_ENABLED = "true";
   childEnv.CACHE_PATH = options.cacheDir;
   childEnv.ASYNC_PLUGIN_ENABLED = "true";
+  childEnv.PLUGIN_TIMEOUT = "15";
   childEnv.ENABLED_PLUGINS = plugins.join(",");
+
+  if (options.channels && options.channels.length > 0) {
+    childEnv.CHANNELS = options.channels.join(",");
+  }
 
   if (options.proxyUrl) {
     childEnv.PROXY = options.proxyUrl;
@@ -890,6 +901,7 @@ export class ManagedPanSouRunner {
         port,
         cacheDir: ensured.paths.cacheDir,
         enabledPlugins: plugins,
+        channels: cfg.pansouChannels,
         proxyUrl: cfg.pansouProxy
       });
 
@@ -1204,10 +1216,37 @@ export class ManagedPanSouProvider implements SearchProvider {
     this.configOverride = options.configOverride;
   }
 
-  async search(keywords: string[]): Promise<RawProviderItem[]> {
-    return this.runner.search(keywords, {
-      timeoutMs: this.timeoutMs,
-      configOverride: this.configOverride
-    });
+  async search(keywords: string[], context?: SearchProviderContext): Promise<RawProviderItem[]> {
+    const targetKeywords = selectPanSouKeywords(keywords);
+    if (targetKeywords.length === 0) return [];
+
+    const runOne = (kw: string) =>
+      this.runner.search([kw], {
+        timeoutMs: this.timeoutMs,
+        configOverride: this.configOverride,
+        cloudTypes: context?.cloudTypes,
+        forceRefresh: context?.forceRefresh
+      });
+
+    if (targetKeywords.length === 1) {
+      return runOne(targetKeywords[0]!);
+    }
+
+    const settled = await Promise.allSettled(targetKeywords.map((kw) => runOne(kw)));
+    const items: RawProviderItem[] = [];
+    let firstError: unknown;
+    let successCount = 0;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        successCount += 1;
+        items.push(...s.value);
+      } else if (!firstError) {
+        firstError = s.reason;
+      }
+    }
+    if (successCount === 0 && firstError) {
+      throw firstError;
+    }
+    return items;
   }
 }

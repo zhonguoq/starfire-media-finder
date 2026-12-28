@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -39,7 +41,7 @@ jobs:
           STARFIRE_VER=$(node -p "require('./plugins/starfire-media-finder/plugin.json').version")
           DEVKIT_VER=$(node -p "require('./kits/evidence-dev-kit/plugin.json').version")
           (cd plugins/starfire-media-finder && zip -rq "../../dist-release/starfire-media-finder-v${STARFIRE_VER}.zip" .)
-          (cd kits/evidence-dev-kit && zip -rq "../../dist-release/evidence-dev-kit-v${DEVKIT_VER}.zip" .)
+          (cd kits/evidence-dev-kit && zip -rq "../../dist-release/evidence-dev-kit-v${DEVKIT_VER}.zip" . -x '.git' '.git/*' '.github/*' 'tests/*' '.gitignore' 'package.json' 'dist-release/*' 'node_modules/*')
 
       - name: Upload bundle zip artifacts
         uses: actions/upload-artifact@v4

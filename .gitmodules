@@ -1,0 +1,3 @@
+[submodule "kits/evidence-dev-kit"]
+	path = kits/evidence-dev-kit
+	url = https://github.com/zhonguoq/evidence-dev-kit.git

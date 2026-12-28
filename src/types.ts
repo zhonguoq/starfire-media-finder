@@ -76,6 +76,12 @@ export interface SearchQueryOptions {
   sourceFilter?: ResourceSourceType[];
   maxResults?: number;
   allowNiche?: boolean;
+  forceRefresh?: boolean;
+}
+
+export interface ProviderRecallStat {
+  provider: string;
+  rawCount: number;
 }
 
 export interface RawProviderItem {
@@ -88,6 +94,7 @@ export interface RawProviderItem {
   sizeLabel?: string;
   fileCount?: number;
   fileNames?: string[];
+  seeders?: number;
   updatedAt?: string;
   channel?: string;
 }
@@ -105,6 +112,7 @@ export interface ResourceCandidate {
   fileCount?: number;
   fileNames?: string[];
   fileListTruncated?: boolean;
+  seeders?: number;
   resolutionTags: string[];
   subtitleTags: string[];
   similarityScore: number;
@@ -137,6 +145,7 @@ export interface SearchAggregationResult {
   seasonGroups: SeasonPackGroup[];
   totalRawCount: number;
   filteredOutCount: number;
+  providerStats?: ProviderRecallStat[];
   providerErrors: Array<{ provider: string; message: string }>;
   usedDemoMode: boolean;
 }

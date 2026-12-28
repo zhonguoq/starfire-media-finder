@@ -7,7 +7,7 @@ const ANIME_HINTS =
 const DOCUMENTARY_HINTS = /(?:纪录片|记录片|documentary|bbc|nhk|国家地理|planet earth)/i;
 
 const TV_HINTS =
-  /(?:第\s*[一二三四五六七八九十两\d]+\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|更新至\s*第?\d+[集话話]|series|season)/i;
+  /(?:第\s*[一二三四五六七八九十两\d]+\s*(?:季|[期]?\s*[-~至到]\s*第?\s*[一二三四五六七八九十两\d]+\s*[季期])|\b\d{1,2}\s*[-~至到]\s*\d{1,2}\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|更新至\s*第?\d+[集话話]|series|season)/i;
 
 const MOVIE_HINTS = /(?:电影|影片|大片|院线|movie|film|蓝光|remux)/i;
 

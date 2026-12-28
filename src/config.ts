@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isCloudMetadataHost } from "./security/ssrf.js";
+import type { ResourceSourceType } from "./types.js";
 
 export type PanSouMode = "managed" | "remote" | "demo";
 
@@ -8,6 +9,41 @@ const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:
 const RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const RELEASE_TAG_RE = /^[A-Za-z0-9._-]+$/;
 const PLUGIN_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const CHANNEL_NAME_RE = /^[A-Za-z0-9_]{2,64}$/;
+const VALID_SOURCE_TYPES = new Set<ResourceSourceType>([
+  "pan115",
+  "baidu",
+  "magnet",
+  "ed2k",
+  "quark",
+  "other"
+]);
+
+function sanitizeSourceFilter(raw: unknown): ResourceSourceType[] | undefined {
+  const list =
+    typeof raw === "string"
+      ? raw.split(",").map((s) => s.trim().toLowerCase())
+      : Array.isArray(raw)
+        ? raw.filter((x): x is string => typeof x === "string").map((s) => s.trim().toLowerCase())
+        : null;
+  if (!list) return undefined;
+  const filtered = Array.from(
+    new Set(list.filter((s): s is ResourceSourceType => VALID_SOURCE_TYPES.has(s as ResourceSourceType)))
+  );
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+function sanitizePanSouChannels(raw: unknown): string[] | undefined {
+  const list =
+    typeof raw === "string"
+      ? raw.split(",").map((s) => s.trim())
+      : Array.isArray(raw)
+        ? raw.filter((x): x is string => typeof x === "string").map((s) => s.trim())
+        : null;
+  if (!list) return undefined;
+  const filtered = Array.from(new Set(list.filter((s) => CHANNEL_NAME_RE.test(s)))).slice(0, 50);
+  return filtered.length > 0 ? filtered : undefined;
+}
 
 export function isValidReleaseRepo(raw?: string): boolean {
   const trimmed = raw?.trim() ?? "";
@@ -70,8 +106,11 @@ export interface AppConfig {
   pansouReleaseTag: string;
   pansouIdleTtlMs: number;
   pansouEnabledPlugins?: string[];
+  pansouChannels?: string[];
   pansouProxy?: string;
   pansouAutoDownload: boolean;
+  defaultSourceFilter?: ResourceSourceType[];
+  enableDirectMagnetProviders: boolean;
   customSearchProviders: string[];
   bangumiUserAgent: string;
   enableNicheProvider: boolean;
@@ -95,7 +134,10 @@ export interface RuntimeFileConfig {
   pansouReleaseTag?: string;
   pansouIdleTtlMs?: number;
   pansouEnabledPlugins?: string[];
+  pansouChannels?: string[];
   pansouProxy?: string;
+  defaultSourceFilter?: ResourceSourceType[];
+  enableDirectMagnetProviders?: boolean;
   customSearchProviders?: string[];
   enableNicheProvider?: boolean;
   nicheProviderUrl?: string;
@@ -111,7 +153,7 @@ export interface RuntimeFileConfig {
 export function buildBangumiUserAgent(env: NodeJS.ProcessEnv = process.env): string {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version = (env.BANGUMI_APP_VERSION || "1.2.1").trim();
+  const version = (env.BANGUMI_APP_VERSION || "1.3.0").trim();
   const appUrl = (
     env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire"
   ).trim();
@@ -149,7 +191,13 @@ export function readRuntimeFileConfig(dataDir?: string): RuntimeFileConfig {
           ? raw.pansouIdleTtlMs
           : undefined,
       pansouEnabledPlugins: sanitizeEnabledPlugins(raw.pansouEnabledPlugins),
+      pansouChannels: sanitizePanSouChannels(raw.pansouChannels),
       pansouProxy: typeof raw.pansouProxy === "string" ? sanitizePanSouProxyUrl(raw.pansouProxy) : undefined,
+      defaultSourceFilter: sanitizeSourceFilter(raw.defaultSourceFilter),
+      enableDirectMagnetProviders:
+        typeof raw.enableDirectMagnetProviders === "boolean"
+          ? raw.enableDirectMagnetProviders
+          : undefined,
       customSearchProviders: Array.isArray(raw.customSearchProviders)
         ? raw.customSearchProviders
             .filter((x): x is string => typeof x === "string")
@@ -248,6 +296,20 @@ export function updateRuntimeFileConfig(
   if ("pansouEnabledPlugins" in patch) {
     next.pansouEnabledPlugins =
       patch.pansouEnabledPlugins === undefined ? undefined : sanitizeEnabledPlugins(patch.pansouEnabledPlugins);
+  }
+  if ("pansouChannels" in patch) {
+    next.pansouChannels =
+      patch.pansouChannels === undefined ? undefined : sanitizePanSouChannels(patch.pansouChannels);
+  }
+  if ("defaultSourceFilter" in patch) {
+    next.defaultSourceFilter =
+      patch.defaultSourceFilter === undefined ? undefined : sanitizeSourceFilter(patch.defaultSourceFilter);
+  }
+  if ("enableDirectMagnetProviders" in patch) {
+    next.enableDirectMagnetProviders =
+      typeof patch.enableDirectMagnetProviders === "boolean"
+        ? patch.enableDirectMagnetProviders
+        : undefined;
   }
   if ("pansouProxy" in patch) {
     if (patch.pansouProxy === undefined || patch.pansouProxy.trim() === "") {
@@ -374,6 +436,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const pansouEnabledPlugins =
     sanitizeEnabledPlugins(env.STARFIRE_PANSOU_ENABLED_PLUGINS) ?? fileCfg.pansouEnabledPlugins;
 
+  const pansouChannels =
+    sanitizePanSouChannels(env.STARFIRE_PANSOU_CHANNELS) ?? fileCfg.pansouChannels;
+
+  const defaultSourceFilter =
+    sanitizeSourceFilter(env.STARFIRE_DEFAULT_SOURCES) ?? fileCfg.defaultSourceFilter;
+
+  const enableDirectMagnetProviders =
+    env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS !== undefined
+      ? env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS.trim().toLowerCase() !== "false"
+      : (fileCfg.enableDirectMagnetProviders ?? true);
+
   const pansouProxy =
     sanitizePanSouProxyUrl(env.STARFIRE_PANSOU_PROXY) ??
     fileCfg.pansouProxy ??
@@ -400,8 +473,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     pansouReleaseTag,
     pansouIdleTtlMs,
     pansouEnabledPlugins,
+    pansouChannels,
     pansouProxy,
     pansouAutoDownload,
+    defaultSourceFilter,
+    enableDirectMagnetProviders,
     customSearchProviders,
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider:

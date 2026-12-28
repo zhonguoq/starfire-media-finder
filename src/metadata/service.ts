@@ -87,9 +87,12 @@ export class MetadataService {
         intent.year
       );
       if (tmdbResults.length > 0) {
+        const enrichedPrimary = tmdbResults[0]
+          ? await this.tmdb.enrichImdbId(tmdbResults[0])
+          : null;
         return {
           intent,
-          primary: tmdbResults[0] ?? null,
+          primary: enrichedPrimary,
           alternatives: tmdbResults.slice(1),
           providerUsed: "tmdb",
           warnings

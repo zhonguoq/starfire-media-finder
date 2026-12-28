@@ -27142,6 +27142,29 @@ var ALLOWED_PROXY_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:", "socks
 var RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 var RELEASE_TAG_RE = /^[A-Za-z0-9._-]+$/;
 var PLUGIN_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+var CHANNEL_NAME_RE = /^[A-Za-z0-9_]{2,64}$/;
+var VALID_SOURCE_TYPES = /* @__PURE__ */ new Set([
+  "pan115",
+  "baidu",
+  "magnet",
+  "ed2k",
+  "quark",
+  "other"
+]);
+function sanitizeSourceFilter(raw) {
+  const list = typeof raw === "string" ? raw.split(",").map((s) => s.trim().toLowerCase()) : Array.isArray(raw) ? raw.filter((x) => typeof x === "string").map((s) => s.trim().toLowerCase()) : null;
+  if (!list) return void 0;
+  const filtered = Array.from(
+    new Set(list.filter((s) => VALID_SOURCE_TYPES.has(s)))
+  );
+  return filtered.length > 0 ? filtered : void 0;
+}
+function sanitizePanSouChannels(raw) {
+  const list = typeof raw === "string" ? raw.split(",").map((s) => s.trim()) : Array.isArray(raw) ? raw.filter((x) => typeof x === "string").map((s) => s.trim()) : null;
+  if (!list) return void 0;
+  const filtered = Array.from(new Set(list.filter((s) => CHANNEL_NAME_RE.test(s)))).slice(0, 50);
+  return filtered.length > 0 ? filtered : void 0;
+}
 function isValidReleaseRepo(raw) {
   const trimmed = raw?.trim() ?? "";
   if (!RELEASE_REPO_RE.test(trimmed)) return false;
@@ -27186,7 +27209,7 @@ function sanitizeEnabledPlugins(raw) {
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version2 = (env.BANGUMI_APP_VERSION || "1.2.1").trim();
+  const version2 = (env.BANGUMI_APP_VERSION || "1.3.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version2} (${appUrl})`;
 }
@@ -27205,7 +27228,10 @@ function readRuntimeFileConfig(dataDir) {
       pansouReleaseTag: typeof raw.pansouReleaseTag === "string" && isValidReleaseTag(raw.pansouReleaseTag) ? raw.pansouReleaseTag.trim() : void 0,
       pansouIdleTtlMs: typeof raw.pansouIdleTtlMs === "number" && Number.isFinite(raw.pansouIdleTtlMs) && raw.pansouIdleTtlMs >= 0 ? raw.pansouIdleTtlMs : void 0,
       pansouEnabledPlugins: sanitizeEnabledPlugins(raw.pansouEnabledPlugins),
+      pansouChannels: sanitizePanSouChannels(raw.pansouChannels),
       pansouProxy: typeof raw.pansouProxy === "string" ? sanitizePanSouProxyUrl(raw.pansouProxy) : void 0,
+      defaultSourceFilter: sanitizeSourceFilter(raw.defaultSourceFilter),
+      enableDirectMagnetProviders: typeof raw.enableDirectMagnetProviders === "boolean" ? raw.enableDirectMagnetProviders : void 0,
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
@@ -27263,6 +27289,15 @@ function updateRuntimeFileConfig(dataDir, patch) {
   }
   if ("pansouEnabledPlugins" in patch) {
     next.pansouEnabledPlugins = patch.pansouEnabledPlugins === void 0 ? void 0 : sanitizeEnabledPlugins(patch.pansouEnabledPlugins);
+  }
+  if ("pansouChannels" in patch) {
+    next.pansouChannels = patch.pansouChannels === void 0 ? void 0 : sanitizePanSouChannels(patch.pansouChannels);
+  }
+  if ("defaultSourceFilter" in patch) {
+    next.defaultSourceFilter = patch.defaultSourceFilter === void 0 ? void 0 : sanitizeSourceFilter(patch.defaultSourceFilter);
+  }
+  if ("enableDirectMagnetProviders" in patch) {
+    next.enableDirectMagnetProviders = typeof patch.enableDirectMagnetProviders === "boolean" ? patch.enableDirectMagnetProviders : void 0;
   }
   if ("pansouProxy" in patch) {
     if (patch.pansouProxy === void 0 || patch.pansouProxy.trim() === "") {
@@ -27339,6 +27374,9 @@ function loadConfig(env = process.env) {
   const envIdleTtl = rawEnvIdleTtl !== void 0 && rawEnvIdleTtl !== "" ? Number(rawEnvIdleTtl) : void 0;
   const pansouIdleTtlMs = envIdleTtl !== void 0 && Number.isFinite(envIdleTtl) && envIdleTtl >= 0 ? envIdleTtl : fileCfg.pansouIdleTtlMs ?? 9e4;
   const pansouEnabledPlugins = sanitizeEnabledPlugins(env.STARFIRE_PANSOU_ENABLED_PLUGINS) ?? fileCfg.pansouEnabledPlugins;
+  const pansouChannels = sanitizePanSouChannels(env.STARFIRE_PANSOU_CHANNELS) ?? fileCfg.pansouChannels;
+  const defaultSourceFilter = sanitizeSourceFilter(env.STARFIRE_DEFAULT_SOURCES) ?? fileCfg.defaultSourceFilter;
+  const enableDirectMagnetProviders = env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS !== void 0 ? env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS.trim().toLowerCase() !== "false" : fileCfg.enableDirectMagnetProviders ?? true;
   const pansouProxy = sanitizePanSouProxyUrl(env.STARFIRE_PANSOU_PROXY) ?? fileCfg.pansouProxy ?? sanitizePanSouProxyUrl(
     env.ALL_PROXY ?? env.all_proxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy
   );
@@ -27352,8 +27390,11 @@ function loadConfig(env = process.env) {
     pansouReleaseTag,
     pansouIdleTtlMs,
     pansouEnabledPlugins,
+    pansouChannels,
     pansouProxy,
     pansouAutoDownload,
+    defaultSourceFilter,
+    enableDirectMagnetProviders,
     customSearchProviders,
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
@@ -27582,7 +27623,7 @@ var PluggableNicheProvider = class {
 // src/metadata/intent.ts
 var ANIME_HINTS = /(?:番剧|新番|动漫|动画|ova|oad|剧场版|anime|bangumi|bgm|日漫|国漫|轻改|漫改|葬送的芙莉莲|进击的巨人|鬼灭之刃|咒术回战|间谍过家家|海贼王|火影忍者|eva|新世纪福音战士)/i;
 var DOCUMENTARY_HINTS = /(?:纪录片|记录片|documentary|bbc|nhk|国家地理|planet earth)/i;
-var TV_HINTS = /(?:第\s*[一二三四五六七八九十两\d]+\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|更新至\s*第?\d+[集话話]|series|season)/i;
+var TV_HINTS = /(?:第\s*[一二三四五六七八九十两\d]+\s*(?:季|[期]?\s*[-~至到]\s*第?\s*[一二三四五六七八九十两\d]+\s*[季期])|\b\d{1,2}\s*[-~至到]\s*\d{1,2}\s*季|s\d{1,2}(?:e\d{1,3})?|美剧|日剧|韩剧|英剧|港剧|台剧|国产剧|连续剧|剧集|全集|全\d+集|更新至\s*第?\d+[集话話]|series|season)/i;
 var MOVIE_HINTS = /(?:电影|影片|大片|院线|movie|film|蓝光|remux)/i;
 var NICHE_HINTS = /(?:番号|无码|有码|\bav\b|\b(?!(?:bd|hd|sd|web|hevc|avc|hdr|dts|aac|uhd|remux|bdrip|webrip|x264|x265|h264|h265|hal)-)[a-z]{2,6}-\d{3,5}\b(?![pi]\b))/i;
 function parseMediaIntent(rawQuery) {
@@ -27851,9 +27892,10 @@ var MetadataService = class {
         intent.year
       );
       if (tmdbResults.length > 0) {
+        const enrichedPrimary = tmdbResults[0] ? await this.tmdb.enrichImdbId(tmdbResults[0]) : null;
         return {
           intent,
-          primary: tmdbResults[0] ?? null,
+          primary: enrichedPrimary,
           alternatives: tmdbResults.slice(1),
           providerUsed: "tmdb",
           warnings
@@ -27906,6 +27948,7 @@ var TmdbClient = class {
   constructor(options) {
     this.options = options;
     this.cache = new TtlCache(options.cacheTtlMs ?? 15 * 60 * 1e3);
+    this.imdbIdCache = new TtlCache(options.cacheTtlMs ?? 15 * 60 * 1e3);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 1e4;
     this.maxRetries = options.maxRetries ?? 3;
@@ -27913,6 +27956,7 @@ var TmdbClient = class {
     this.baseUrl = options.baseUrl ?? "https://api.themoviedb.org/3";
   }
   cache;
+  imdbIdCache;
   fetchImpl;
   timeoutMs;
   maxRetries;
@@ -27927,10 +27971,14 @@ var TmdbClient = class {
         response = await this.fetchImpl(url, {
           method: "GET",
           headers,
+          redirect: "error",
           signal: AbortSignal.timeout(this.timeoutMs)
         });
       } catch (err) {
         throw new Error(`TMDB API network error: ${formatNetworkError(err)}`);
+      }
+      if (response.status >= 300 && response.status < 400) {
+        throw new Error(`TMDB API unexpected redirect (HTTP ${response.status}) blocked`);
       }
       if (response.status !== 429 || attempt >= this.maxRetries) {
         return response;
@@ -28002,12 +28050,87 @@ var TmdbClient = class {
     this.cache.set(cacheKey, mapped);
     return mapped;
   }
+  async fetchExternalImdbId(mediaType, tmdbId) {
+    if (!Number.isInteger(tmdbId) || tmdbId <= 0) return void 0;
+    const cacheKey = `${mediaType}:${tmdbId}`;
+    const cached2 = this.imdbIdCache.get(cacheKey);
+    if (cached2 !== void 0) {
+      return cached2 ?? void 0;
+    }
+    const bearer = await this.options.secretStore.getSecret("TMDB_BEARER_TOKEN");
+    const apiKey = await this.options.secretStore.getSecret("TMDB_API_KEY");
+    if (!bearer && !apiKey) {
+      return void 0;
+    }
+    const url = new URL(`${this.baseUrl}/${mediaType}/${tmdbId}/external_ids`);
+    const headers = { Accept: "application/json" };
+    if (bearer) {
+      headers.Authorization = `Bearer ${bearer}`;
+    } else if (apiKey) {
+      url.searchParams.set("api_key", apiKey);
+    }
+    try {
+      const res = await this.fetchWithBackoff(url.toString(), headers);
+      if (!res.ok) {
+        return void 0;
+      }
+      const payload = await res.json();
+      const rawImdb = typeof payload?.imdb_id === "string" ? payload.imdb_id.trim() : "";
+      const valid = /^tt\d{5,12}$/i.test(rawImdb) ? rawImdb.toLowerCase() : null;
+      this.imdbIdCache.set(cacheKey, valid);
+      return valid ?? void 0;
+    } catch {
+      return void 0;
+    }
+  }
+  async enrichImdbId(meta) {
+    if (meta.imdbId) return meta;
+    const match = meta.externalId.match(/^tmdb:(movie|tv):(\d+)$/);
+    if (!match?.[1] || !match[2]) return meta;
+    const mediaType = match[1];
+    const tmdbId = Number(match[2]);
+    const imdbId = await this.fetchExternalImdbId(mediaType, tmdbId);
+    return imdbId ? { ...meta, imdbId } : meta;
+  }
 };
 
 // src/search/filter.ts
 import { createHash as createHash2 } from "node:crypto";
 
 // src/search/pansou.ts
+function mapSourceFilterToPanSouCloudTypes(sourceFilter) {
+  if (!sourceFilter || sourceFilter.length === 0) return void 0;
+  const mapped = [];
+  for (const s of sourceFilter) {
+    if (s === "pan115") mapped.push("115");
+    else if (s === "baidu") mapped.push("baidu");
+    else if (s === "magnet") mapped.push("magnet");
+    else if (s === "ed2k") mapped.push("ed2k");
+    else if (s === "quark") mapped.push("quark");
+  }
+  const unique = Array.from(new Set(mapped));
+  return unique.length > 0 ? unique : void 0;
+}
+var CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+function normalizeSearchKeyword(kw) {
+  return kw.replace(/['’`]/g, "").replace(/[:：]/g, " ").replace(/\s+/g, " ").trim();
+}
+function selectPanSouKeywords(keywords) {
+  const cleaned = keywords.map((k) => k.trim()).filter(Boolean);
+  if (cleaned.length === 0) return [];
+  const primary = cleaned[0];
+  const primaryHasCjk = CJK_CHAR_RE.test(primary);
+  const primaryNorm = normalizeSearchKeyword(primary).toLowerCase();
+  for (const alt of cleaned.slice(1)) {
+    const altHasCjk = CJK_CHAR_RE.test(alt);
+    if (altHasCjk === primaryHasCjk) continue;
+    const altClean = normalizeSearchKeyword(alt) || alt;
+    if (altClean.toLowerCase() !== primaryNorm) {
+      return [primary, altClean];
+    }
+  }
+  return [primary];
+}
 function detectSourceType(url, hintType) {
   const lowerHint = (hintType ?? "").toLowerCase();
   const lowerUrl = url.toLowerCase();
@@ -28104,9 +28227,9 @@ var PanSouProvider = class {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? 25e3;
   }
-  async search(keywords) {
-    const primaryKeyword = keywords[0]?.trim();
-    if (!primaryKeyword) return [];
+  async search(keywords, context) {
+    const targetKeywords = selectPanSouKeywords(keywords);
+    if (targetKeywords.length === 0) return [];
     const endpoint = `${this.baseUrl}/api/search`;
     const parsedBase = new URL(this.baseUrl);
     const normalizedHost = parsedBase.hostname.replace(/^\[|\]$/g, "").toLowerCase();
@@ -28117,23 +28240,51 @@ var PanSouProvider = class {
       allowLocalHosts: isExplicitLoopback ? [parsedBase.hostname] : [],
       allowHttpForLocal: isExplicitLoopback
     });
-    const res = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        kw: primaryKeyword,
+    const queryOne = async (kw) => {
+      const body = {
+        kw,
         res: "merge"
-      }),
-      signal: AbortSignal.timeout(this.timeoutMs)
-    });
-    if (!res.ok) {
-      throw new Error(`PanSou API returned HTTP ${res.status}`);
+      };
+      if (context?.cloudTypes && context.cloudTypes.length > 0) {
+        body.cloud_types = context.cloudTypes;
+      }
+      if (context?.forceRefresh) {
+        body.refresh = true;
+      }
+      const res = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs)
+      });
+      if (!res.ok) {
+        throw new Error(`PanSou API returned HTTP ${res.status}`);
+      }
+      const payload = await res.json();
+      return parsePanSouResponse(payload, this.name);
+    };
+    if (targetKeywords.length === 1) {
+      return queryOne(targetKeywords[0]);
     }
-    const payload = await res.json();
-    return parsePanSouResponse(payload, this.name);
+    const settled = await Promise.allSettled(targetKeywords.map((kw) => queryOne(kw)));
+    const items = [];
+    let firstError;
+    let successCount = 0;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        successCount += 1;
+        items.push(...s.value);
+      } else if (!firstError) {
+        firstError = s.reason;
+      }
+    }
+    if (successCount === 0 && firstError) {
+      throw firstError;
+    }
+    return items;
   }
 };
 var DemoFixtureProvider = class {
@@ -28226,8 +28377,11 @@ function extractSubtitleTags(title) {
   if (/生肉|raw\b/i.test(title)) tags.push("\u751F\u8089");
   return Array.from(new Set(tags));
 }
+function normalizeForComparison(text) {
+  return text.toLowerCase().replace(/['’`]/g, "").replace(/[._:：\-/]+/g, " ").replace(/\s+/g, " ").trim();
+}
 function tokenize(text) {
-  const separated = text.toLowerCase().replace(/([\u4e00-\u9fff])([a-z0-9])/gi, "$1 $2").replace(/([a-z0-9])([\u4e00-\u9fff])/gi, "$1 $2");
+  const separated = text.toLowerCase().replace(/['’`]/g, "").replace(/([\u4e00-\u9fff])([a-z0-9])/gi, "$1 $2").replace(/([a-z0-9])([\u4e00-\u9fff])/gi, "$1 $2");
   const normalized = separated.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const tokens = [];
   for (const part of normalized.split(/\s+/)) {
@@ -28278,6 +28432,7 @@ function extractSizeFromTitle(title) {
 }
 function computeTitleSimilarity(candidateTitle, referenceTitles) {
   const candLower = candidateTitle.toLowerCase();
+  const candNorm = normalizeForComparison(candidateTitle);
   const candTokens = new Set(tokenize(candidateTitle));
   if (candTokens.size === 0) return 0;
   let best = 0;
@@ -28285,7 +28440,8 @@ function computeTitleSimilarity(candidateTitle, referenceTitles) {
     const refTrim = ref.trim();
     if (!refTrim) continue;
     const refLower = refTrim.toLowerCase();
-    if (containsWithDigitBoundary(candLower, refLower)) {
+    const refNorm = normalizeForComparison(refTrim);
+    if (containsWithDigitBoundary(candLower, refLower) || refNorm.length > 0 && containsWithDigitBoundary(candNorm, refNorm)) {
       best = Math.max(best, 1);
       continue;
     }
@@ -28357,13 +28513,15 @@ function dedupCandidateScore(item, similarityScore, minSimilarity) {
   return score;
 }
 function mergeRawProviderItems(winner, loser) {
+  const maxSeeders = winner.seeders !== void 0 && loser.seeders !== void 0 ? Math.max(winner.seeders, loser.seeders) : winner.seeders ?? loser.seeders;
   return {
     ...winner,
     extractCode: winner.extractCode ?? loser.extractCode,
     sizeBytes: winner.sizeBytes ?? loser.sizeBytes,
     sizeLabel: winner.sizeLabel ?? loser.sizeLabel,
     fileCount: winner.fileCount ?? loser.fileCount,
-    fileNames: winner.fileNames && winner.fileNames.length > 0 ? winner.fileNames : loser.fileNames
+    fileNames: winner.fileNames && winner.fileNames.length > 0 ? winner.fileNames : loser.fileNames,
+    seeders: maxSeeders
   };
 }
 function filterAndRankCandidates(rawItems, options) {
@@ -28462,6 +28620,28 @@ function filterAndRankCandidates(rawItems, options) {
     }
     if (riskLevel === "high") rankScore -= 40;
     else if (riskLevel === "medium") rankScore -= 5;
+    if (typeof item.seeders === "number") {
+      if (item.seeders >= 20) rankScore += 6;
+      else if (item.seeders >= 5) rankScore += 3;
+      else if (item.seeders >= 1) rankScore += 1;
+      else rankScore -= 4;
+    }
+    const targetSeasonFrom = options.intent.seasonFrom ?? options.intent.season;
+    const targetSeasonTo = options.intent.seasonTo ?? options.intent.season;
+    const seriesInfo = targetSeasonFrom !== void 0 || targetSeasonTo !== void 0 ? parseSeriesInfo(item.title, item.fileNames) : void 0;
+    if (seriesInfo && seriesInfo.seasons.length > 0) {
+      const lo = targetSeasonFrom ?? 1;
+      const hi = targetSeasonTo ?? 30;
+      const hasInRange = seriesInfo.seasons.some((s) => s >= lo && s <= hi);
+      if (hasInRange) {
+        rankScore += 14;
+        if (seriesInfo.isFullSeason) {
+          rankScore += 10;
+        }
+      } else {
+        rankScore -= 25;
+      }
+    }
     const recommendedChannel = sourceType === "pan115" || sourceType === "magnet" || sourceType === "ed2k" ? "115" : sourceType === "baidu" ? "baidu" : "manual";
     const id = createHash2("sha256").update(dedupKey).digest("hex").slice(0, 10);
     kept.push({
@@ -28475,6 +28655,7 @@ function filterAndRankCandidates(rawItems, options) {
       sizeLabel: formatBytes(effectiveSizeBytes, effectiveSizeLabel),
       fileCount: item.fileCount,
       fileNames: item.fileNames && item.fileNames.length > 0 ? item.fileNames.map((n) => n.trim()).filter(Boolean).slice(0, 30) : void 0,
+      seeders: item.seeders,
       resolutionTags,
       subtitleTags,
       similarityScore,
@@ -28487,9 +28668,61 @@ function filterAndRankCandidates(rawItems, options) {
     });
   }
   kept.sort((a, b) => b.rankScore - a.rankScore);
-  const sliced = kept.slice(0, maxResults);
-  filteredOutCount += Math.max(0, kept.length - sliced.length);
-  const candidates = sliced.map((c, idx) => ({
+  let selected;
+  const rangeFrom = options.intent.seasonFrom;
+  const rangeTo = options.intent.seasonTo;
+  if (rangeFrom !== void 0 && rangeTo !== void 0 && rangeTo > rangeFrom && kept.length > maxResults) {
+    const selectedIds = /* @__PURE__ */ new Set();
+    const chosen = [];
+    const buckets = /* @__PURE__ */ new Map();
+    for (let s = rangeFrom; s <= rangeTo; s += 1) {
+      buckets.set(s, []);
+    }
+    for (const c of kept) {
+      const info = parseSeriesInfo(c.title, c.fileNames);
+      const inRange = info.seasons.filter((s) => s >= rangeFrom && s <= rangeTo);
+      if (inRange.length === 0) continue;
+      for (const s of inRange) {
+        buckets.get(s)?.push(c);
+      }
+    }
+    for (const list of buckets.values()) {
+      list.sort((a, b) => {
+        const aHigh = a.riskLevel === "high" ? 1 : 0;
+        const bHigh = b.riskLevel === "high" ? 1 : 0;
+        if (aHigh !== bHigh) return aHigh - bHigh;
+        const aFull = parseSeriesInfo(a.title, a.fileNames).isFullSeason ? 1 : 0;
+        const bFull = parseSeriesInfo(b.title, b.fileNames).isFullSeason ? 1 : 0;
+        if (aFull !== bFull) return bFull - aFull;
+        return b.rankScore - a.rankScore;
+      });
+    }
+    let madeProgress = true;
+    while (chosen.length < maxResults && madeProgress) {
+      madeProgress = false;
+      for (let s = rangeFrom; s <= rangeTo && chosen.length < maxResults; s += 1) {
+        const list = buckets.get(s) ?? [];
+        const pick2 = list.find((item) => !selectedIds.has(item.id));
+        if (pick2) {
+          selectedIds.add(pick2.id);
+          chosen.push(pick2);
+          madeProgress = true;
+        }
+      }
+    }
+    for (const c of kept) {
+      if (chosen.length >= maxResults) break;
+      if (!selectedIds.has(c.id)) {
+        selectedIds.add(c.id);
+        chosen.push(c);
+      }
+    }
+    selected = chosen.sort((a, b) => b.rankScore - a.rankScore);
+  } else {
+    selected = kept.slice(0, maxResults);
+  }
+  filteredOutCount += Math.max(0, kept.length - selected.length);
+  const candidates = selected.map((c, idx) => ({
     ...c,
     index: idx + 1
   }));
@@ -28693,69 +28926,147 @@ var SearchAggregator = class {
       )
     ).slice(0, MAX_SEARCH_KEYWORDS);
     const providerErrors = [];
+    const failedProviderNames = /* @__PURE__ */ new Set();
+    const providerStatsMap = /* @__PURE__ */ new Map();
+    const addProviderStat = (name, count) => {
+      providerStatsMap.set(name, (providerStatsMap.get(name) ?? 0) + count);
+    };
     let rawItems = [];
-    if (explicitKeywords.length > 0) {
-      const tasks = [];
-      for (const kw of recallKeywords) {
-        for (const provider of this.providers) {
-          tasks.push({ provider, keyword: kw });
-        }
+    const sourceFilterSet = options.sourceFilter && options.sourceFilter.length > 0 ? new Set(options.sourceFilter) : null;
+    const activeProviders = this.providers.filter((provider) => {
+      if (!sourceFilterSet || !provider.producedSourceTypes || provider.producedSourceTypes.length === 0) {
+        return true;
       }
-      for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
-        const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
-        const settled = await Promise.allSettled(
-          batch.map(async ({ provider, keyword }) => {
-            try {
-              return await provider.search([keyword]);
-            } catch (err) {
-              providerErrors.push({
-                provider: `${provider.name}(${keyword})`,
-                message: err.message
-              });
-              return [];
-            }
-          })
-        );
-        for (const res of settled) {
-          if (res.status === "fulfilled") {
-            rawItems.push(...res.value);
-          }
+      return provider.producedSourceTypes.some((t) => sourceFilterSet.has(t));
+    });
+    const providerContext = {
+      imdbId: resolved.primary?.imdbId,
+      mediaType: resolved.primary?.mediaType ?? intent.mediaType,
+      year: intent.year ?? resolved.primary?.year,
+      season: intent.season,
+      seasonFrom: intent.seasonFrom,
+      seasonTo: intent.seasonTo,
+      canonicalTitle: options.canonicalTitle ?? resolved.primary?.title,
+      originalTitle: resolved.primary?.originalTitle,
+      aliases: Array.from(
+        new Set(
+          [
+            ...options.aliases ?? [],
+            ...resolved.primary?.aliases ?? []
+          ].filter((s) => Boolean(s && s.trim().length > 0))
+        )
+      ),
+      cloudTypes: mapSourceFilterToPanSouCloudTypes(options.sourceFilter),
+      forceRefresh: options.forceRefresh
+    };
+    const singleContextProviders = activeProviders.filter((p) => p.queryMode === "single-context");
+    const keywordProviders = activeProviders.filter((p) => p.queryMode !== "single-context");
+    const tasks = [];
+    if (explicitKeywords.length > 0) {
+      for (const kw of recallKeywords) {
+        for (const provider of keywordProviders) {
+          tasks.push({ provider, keywords: [kw], label: `${provider.name}(${kw})` });
         }
       }
     } else {
+      for (const provider of keywordProviders) {
+        tasks.push({ provider, keywords: recallKeywords, label: provider.name });
+      }
+    }
+    for (const provider of singleContextProviders) {
+      tasks.push({ provider, keywords: recallKeywords, label: provider.name });
+    }
+    for (let i = 0; i < tasks.length; i += KEYWORD_RECALL_CONCURRENCY) {
+      const batch = tasks.slice(i, i + KEYWORD_RECALL_CONCURRENCY);
       const settled = await Promise.allSettled(
-        this.providers.map(async (provider) => {
+        batch.map(async ({ provider, keywords, label }) => {
           try {
-            return await provider.search(recallKeywords);
+            const items = await provider.search(keywords, providerContext);
+            addProviderStat(provider.name, items.length);
+            return items;
           } catch (err) {
+            addProviderStat(provider.name, 0);
+            failedProviderNames.add(provider.name);
             providerErrors.push({
-              provider: provider.name,
+              provider: label,
               message: err.message
             });
             return [];
           }
         })
       );
-      rawItems = settled.flatMap((res) => res.status === "fulfilled" ? res.value : []);
+      for (const res of settled) {
+        if (res.status === "fulfilled") {
+          rawItems.push(...res.value);
+        }
+      }
     }
-    const usedDemoMode = this.providers.length > 0 && this.providers.every((p) => Boolean(p.isDemo));
-    const requestedMax = options.maxResults ?? 15;
+    const usedDemoMode = activeProviders.length > 0 && activeProviders.every((p) => Boolean(p.isDemo));
+    const defaultMaxResults = intent.seasonFrom !== void 0 && intent.seasonTo !== void 0 && intent.seasonTo - intent.seasonFrom >= 2 ? Math.min(40, Math.max(20, (intent.seasonTo - intent.seasonFrom + 1) * 3)) : 15;
+    const requestedMax = options.maxResults ?? defaultMaxResults;
     const shouldEnrich = !usedDemoMode && await this.canRunPan115Enrichment();
     const isMultiSeasonRecall = explicitKeywords.length > 0 && recallKeywords.length > 1 || intent.seasonFrom !== void 0 || intent.seasonTo !== void 0;
     const enrichCap = isMultiSeasonRecall ? MAX_PAN115_ENRICH_MULTI_SEASON_CANDIDATES : MAX_PAN115_ENRICH_CANDIDATES;
-    const preLimit = shouldEnrich ? Math.min(30, requestedMax + (isMultiSeasonRecall ? 10 : 6)) : requestedMax;
+    const preLimit = shouldEnrich ? Math.min(50, requestedMax + (isMultiSeasonRecall ? 10 : 6)) : requestedMax;
+    const apostropheVariants = [resolved.primary?.originalTitle, options.canonicalTitle].filter((s) => Boolean(s && s.trim().length > 0)).map((s) => normalizeSearchKeyword(s));
     const extraReferenceTitles = Array.from(
       new Set(
-        [options.canonicalTitle, ...options.aliases ?? []].map((s) => s?.trim()).filter((s) => Boolean(s && s.length > 0))
+        [options.canonicalTitle, ...options.aliases ?? [], ...apostropheVariants].map((s) => s?.trim()).filter((s) => Boolean(s && s.length > 0))
       )
     );
-    const filtered = filterAndRankCandidates(rawItems, {
+    let filtered = filterAndRankCandidates(rawItems, {
       intent,
       metadata: resolved.primary,
       extraReferenceTitles,
       sourceFilter: options.sourceFilter,
       maxResults: preLimit
     });
+    const retryableKeywordProviders = keywordProviders.filter(
+      (p) => !failedProviderNames.has(p.name)
+    );
+    if (!usedDemoMode && !options.forceRefresh && filtered.candidates.length < 3 && retryableKeywordProviders.length > 0) {
+      const cleanedOriginal = resolved.primary?.originalTitle ? normalizeSearchKeyword(resolved.primary.originalTitle) : "";
+      const fallbackKeywords = Array.from(
+        new Set(
+          [cleanedOriginal, recallKeywords[0]].filter((k) => Boolean(k && k.length > 0))
+        )
+      ).slice(0, 2);
+      if (fallbackKeywords.length > 0) {
+        const retryContext = {
+          ...providerContext,
+          forceRefresh: true
+        };
+        const retrySettled = await Promise.allSettled(
+          retryableKeywordProviders.map(async (provider) => {
+            try {
+              const items = await provider.search(fallbackKeywords, retryContext);
+              addProviderStat(provider.name, items.length);
+              return items;
+            } catch (err) {
+              providerErrors.push({
+                provider: `${provider.name}(retry)`,
+                message: err.message
+              });
+              return [];
+            }
+          })
+        );
+        const retryItems = retrySettled.flatMap((r) => r.status === "fulfilled" ? r.value : []);
+        if (retryItems.length > 0) {
+          rawItems = [...rawItems, ...retryItems];
+          filtered = filterAndRankCandidates(rawItems, {
+            intent,
+            metadata: resolved.primary,
+            extraReferenceTitles,
+            sourceFilter: options.sourceFilter,
+            maxResults: preLimit
+          });
+        }
+      }
+    }
+    const providerStats = Array.from(providerStatsMap.entries()).map(
+      ([provider, rawCount]) => ({ provider, rawCount })
+    );
     let candidates = filtered.candidates;
     let filteredOutCount = filtered.filteredOutCount;
     if (shouldEnrich) {
@@ -28817,6 +29128,7 @@ var SearchAggregator = class {
       seasonGroups,
       totalRawCount: rawItems.length,
       filteredOutCount,
+      providerStats: providerStats.length > 0 ? providerStats : void 0,
       providerErrors,
       usedDemoMode
     };
@@ -29346,7 +29658,11 @@ function buildPanSouChildEnv(options) {
   childEnv.CACHE_ENABLED = "true";
   childEnv.CACHE_PATH = options.cacheDir;
   childEnv.ASYNC_PLUGIN_ENABLED = "true";
+  childEnv.PLUGIN_TIMEOUT = "15";
   childEnv.ENABLED_PLUGINS = plugins.join(",");
+  if (options.channels && options.channels.length > 0) {
+    childEnv.CHANNELS = options.channels.join(",");
+  }
   if (options.proxyUrl) {
     childEnv.PROXY = options.proxyUrl;
   }
@@ -29486,6 +29802,7 @@ var ManagedPanSouRunner = class {
         port,
         cacheDir: ensured.paths.cacheDir,
         enabledPlugins: plugins,
+        channels: cfg.pansouChannels,
         proxyUrl: cfg.pansouProxy
       });
       const proc = spawn2(ensured.binaryPath, [], {
@@ -29743,13 +30060,609 @@ var ManagedPanSouProvider = class {
     this.timeoutMs = options.timeoutMs;
     this.configOverride = options.configOverride;
   }
-  async search(keywords) {
-    return this.runner.search(keywords, {
+  async search(keywords, context) {
+    const targetKeywords = selectPanSouKeywords(keywords);
+    if (targetKeywords.length === 0) return [];
+    const runOne = (kw) => this.runner.search([kw], {
       timeoutMs: this.timeoutMs,
-      configOverride: this.configOverride
+      configOverride: this.configOverride,
+      cloudTypes: context?.cloudTypes,
+      forceRefresh: context?.forceRefresh
     });
+    if (targetKeywords.length === 1) {
+      return runOne(targetKeywords[0]);
+    }
+    const settled = await Promise.allSettled(targetKeywords.map((kw) => runOne(kw)));
+    const items = [];
+    let firstError;
+    let successCount = 0;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        successCount += 1;
+        items.push(...s.value);
+      } else if (!firstError) {
+        firstError = s.reason;
+      }
+    }
+    if (successCount === 0 && firstError) {
+      throw firstError;
+    }
+    return items;
   }
 };
+
+// src/search/magnet-providers.ts
+var DEFAULT_TIMEOUT_MS = 9e3;
+var MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+var MAX_RSS_ITEMS = 40;
+var MAX_EZTV_PAGES = 3;
+var MAX_KNABEN_QUERIES = 4;
+var BTIH_HEX_RE = /^[a-fA-F0-9]{40}$/;
+var BTIH_BASE32_RE = /^[A-Z2-7]{32}$/i;
+var ZERO_HASH_RE = /^0{40}$/;
+var CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+var JP_KANA_RE = /[\u3040-\u30ff]/;
+var ANIME_SIGNAL_RE = /动画|动漫|新番|番剧|ova|oad|剧场版|anime|re[:：]/i;
+function hasControlOrWhitespace(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 32 || code === 127) return true;
+  }
+  return /\s/.test(text);
+}
+var PUBLIC_TRACKERS = [
+  "udp://tracker.opentrackr.org:1337/announce",
+  "udp://open.stealth.si:80/announce",
+  "udp://tracker.torrent.eu.org:451/announce",
+  "udp://open.demonii.com:1337/announce"
+];
+function isValidInfoHash(raw) {
+  const hash = (raw ?? "").trim();
+  if (!hash || ZERO_HASH_RE.test(hash)) return void 0;
+  if (BTIH_HEX_RE.test(hash) || BTIH_BASE32_RE.test(hash)) {
+    return hash.toLowerCase();
+  }
+  return void 0;
+}
+function buildMagnetUri(infoHash, displayName) {
+  const params = new URLSearchParams();
+  params.set("dn", displayName.slice(0, 200));
+  for (const tr of PUBLIC_TRACKERS) {
+    params.append("tr", tr);
+  }
+  return `magnet:?xt=urn:btih:${infoHash}&${params.toString()}`;
+}
+function isValidMagnetUrl(raw) {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed.toLowerCase().startsWith("magnet:?")) return void 0;
+  if (hasControlOrWhitespace(trimmed)) return void 0;
+  const match = trimmed.match(/xt=urn:btih:([a-zA-Z0-9]{32,40})(?:&|$)/i);
+  if (!match?.[1] || !isValidInfoHash(match[1])) return void 0;
+  return trimmed;
+}
+function assertNoRedirect(providerName, res) {
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`${providerName} unexpected redirect (HTTP ${res.status}) blocked by SSRF guard`);
+  }
+}
+function hasJapaneseOrAnimeSignal(keywords, context) {
+  const orig = context?.originalTitle ?? "";
+  if (JP_KANA_RE.test(orig) || ANIME_SIGNAL_RE.test(orig)) return true;
+  if (context?.aliases?.some((a) => JP_KANA_RE.test(a) || ANIME_SIGNAL_RE.test(a))) return true;
+  if (keywords.some((k) => JP_KANA_RE.test(k) || ANIME_SIGNAL_RE.test(k))) return true;
+  const canon = (context?.canonicalTitle ?? "").trim();
+  if (orig.trim() && canon && CJK_RE.test(orig) && orig.trim() !== canon) return true;
+  return false;
+}
+function decodeXmlEntities(input) {
+  return input.replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/, "$1").replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_m, dec) => {
+    const code = Number(dec);
+    return Number.isInteger(code) && code >= 32 && code <= 1114111 ? String.fromCodePoint(code) : "";
+  }).replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+    const code = Number.parseInt(hex, 16);
+    return Number.isInteger(code) && code >= 32 && code <= 1114111 ? String.fromCodePoint(code) : "";
+  }).replace(/&amp;/g, "&").trim();
+}
+function extractXmlTag(block, tagName) {
+  const escaped = tagName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = block.match(new RegExp(`<${escaped}(?:\\s[^>]*)?>([\\s\\S]*?)</${escaped}>`, "i"));
+  return match?.[1] !== void 0 ? decodeXmlEntities(match[1]) : void 0;
+}
+function parseHumanSizeToBytes(raw) {
+  if (!raw) return void 0;
+  const match = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(TiB|GiB|MiB|KiB|TB|GB|MB|KB|B)$/i);
+  if (!match?.[1] || !match?.[2]) return void 0;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return void 0;
+  const unit = match[2].toUpperCase();
+  const mult = unit === "TIB" ? 1024 ** 4 : unit === "GIB" ? 1024 ** 3 : unit === "MIB" ? 1024 ** 2 : unit === "KIB" ? 1024 : unit === "TB" ? 1e3 ** 4 : unit === "GB" ? 1e3 ** 3 : unit === "MB" ? 1e3 ** 2 : unit === "KB" ? 1e3 : 1;
+  return Math.round(num * mult);
+}
+function parseUnixTimestampToIso(raw) {
+  const sec = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(sec) || sec <= 0) return void 0;
+  try {
+    return new Date(sec * 1e3).toISOString().slice(0, 10);
+  } catch {
+    return void 0;
+  }
+}
+function parsePositiveInt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : void 0;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) && n >= 0 ? n : void 0;
+  }
+  return void 0;
+}
+async function readResponseTextWithLimit(res, maxBytes) {
+  const contentLenHeader = res.headers.get("content-length");
+  if (contentLenHeader) {
+    const parsedLen = Number(contentLenHeader);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new Error(`Provider response rejected: Content-Length ${parsedLen} exceeds ${maxBytes} bytes`);
+    }
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {
+          });
+          throw new Error(`Provider response rejected: body exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c)), total).toString("utf8");
+  }
+  const ab = await res.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    throw new Error(`Provider response rejected: body exceeded ${maxBytes} bytes`);
+  }
+  return Buffer.from(ab).toString("utf8");
+}
+function pickLatinTitle(keywords, context) {
+  const candidates = [
+    context?.originalTitle,
+    ...context?.aliases ?? [],
+    context?.canonicalTitle,
+    ...keywords
+  ];
+  for (const raw of candidates) {
+    const cleaned = raw ? normalizeSearchKeyword(raw) : "";
+    if (!cleaned) continue;
+    if (!CJK_RE.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  const fallback = keywords[0] ? normalizeSearchKeyword(keywords[0]) : "";
+  return fallback || void 0;
+}
+function pickCjkTitle(keywords, context) {
+  const candidates = [
+    context?.canonicalTitle,
+    ...context?.aliases ?? [],
+    ...keywords
+  ];
+  for (const raw of candidates) {
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) continue;
+    if (CJK_RE.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return void 0;
+}
+function padSeason2(s) {
+  return String(s).padStart(2, "0");
+}
+var ApiBayProvider = class {
+  name = "apibay";
+  queryMode = "single-context";
+  producedSourceTypes = ["magnet"];
+  fetchImpl;
+  timeoutMs;
+  constructor(options = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  async queryApiBay(q) {
+    const url = `https://apibay.org/q.php?q=${encodeURIComponent(q)}`;
+    assertSafeOutboundUrl(url, {
+      allowedExactHosts: ["apibay.org"],
+      allowedHostSuffixes: []
+    });
+    const res = await this.fetchImpl(url, {
+      method: "GET",
+      headers: { Accept: "application/json", "User-Agent": "starfire-media-finder/1.3.0" },
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs)
+    });
+    assertNoRedirect("ApiBay", res);
+    if (!res.ok) {
+      throw new Error(`ApiBay returned HTTP ${res.status}`);
+    }
+    const text = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES);
+    const data = JSON.parse(text);
+    if (!Array.isArray(data)) return [];
+    const items = [];
+    for (const row of data) {
+      if (!row || typeof row !== "object") continue;
+      const rec = row;
+      if (String(rec.id ?? "") === "0") continue;
+      const title = typeof rec.name === "string" ? rec.name.trim() : "";
+      const hash = isValidInfoHash(typeof rec.info_hash === "string" ? rec.info_hash : void 0);
+      if (!title || !hash) continue;
+      const sizeBytes = parsePositiveInt(rec.size);
+      const seeders = parsePositiveInt(rec.seeders);
+      const updatedAt = parseUnixTimestampToIso(
+        typeof rec.added === "string" || typeof rec.added === "number" ? rec.added : void 0
+      );
+      items.push({
+        provider: this.name,
+        title,
+        url: buildMagnetUri(hash, title),
+        sourceType: "magnet",
+        sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : void 0,
+        seeders,
+        updatedAt,
+        channel: "apibay"
+      });
+    }
+    return items;
+  }
+  async search(keywords, context) {
+    const imdbId = context?.imdbId && /^tt\d{5,12}$/i.test(context.imdbId) ? context.imdbId.toLowerCase() : void 0;
+    if (imdbId) {
+      const byImdb = await this.queryApiBay(imdbId);
+      if (byImdb.length > 0) return byImdb;
+    }
+    const fallbackKw = pickLatinTitle(keywords, context);
+    if (!fallbackKw) return [];
+    return this.queryApiBay(fallbackKw);
+  }
+};
+var EztvProvider = class {
+  name = "eztv";
+  queryMode = "single-context";
+  producedSourceTypes = ["magnet"];
+  fetchImpl;
+  timeoutMs;
+  constructor(options = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  async search(_keywords, context) {
+    if (!context?.imdbId || context.mediaType === "movie") return [];
+    const match = context.imdbId.match(/^tt(\d{5,12})$/i);
+    if (!match?.[1]) return [];
+    const numericId = match[1];
+    const targetMinSeason = context.season ?? context.seasonFrom;
+    const items = [];
+    let totalCount = 0;
+    let minSeasonSeen = Number.POSITIVE_INFINITY;
+    for (let page = 1; page <= MAX_EZTV_PAGES; page += 1) {
+      const url = `https://eztvx.to/api/get-torrents?imdb_id=${numericId}&limit=100&page=${page}`;
+      assertSafeOutboundUrl(url, {
+        allowedExactHosts: ["eztvx.to"],
+        allowedHostSuffixes: []
+      });
+      const res = await this.fetchImpl(url, {
+        method: "GET",
+        headers: { Accept: "application/json", "User-Agent": "starfire-media-finder/1.3.0" },
+        redirect: "error",
+        signal: AbortSignal.timeout(this.timeoutMs)
+      });
+      assertNoRedirect("EZTV", res);
+      if (!res.ok) {
+        if (page === 1) throw new Error(`EZTV returned HTTP ${res.status}`);
+        break;
+      }
+      const text = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES);
+      const payload = JSON.parse(text);
+      if (page === 1) {
+        totalCount = parsePositiveInt(payload.torrents_count) ?? 0;
+      }
+      const rows = Array.isArray(payload.torrents) ? payload.torrents : [];
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        const title = typeof row.title === "string" ? row.title.trim() : "";
+        if (!title) continue;
+        const magnetRaw = typeof row.magnet_url === "string" ? row.magnet_url : void 0;
+        const hash = isValidInfoHash(typeof row.hash === "string" ? row.hash : void 0);
+        const urlResolved = isValidMagnetUrl(magnetRaw) ?? (hash ? buildMagnetUri(hash, title) : void 0);
+        if (!urlResolved) continue;
+        const seasonNum = parsePositiveInt(row.season);
+        if (seasonNum && seasonNum > 0 && seasonNum < minSeasonSeen) {
+          minSeasonSeen = seasonNum;
+        }
+        const sizeBytes = parsePositiveInt(row.size_bytes);
+        const seeders = parsePositiveInt(row.seeds);
+        const updatedAt = parseUnixTimestampToIso(
+          typeof row.date_released_unix === "number" || typeof row.date_released_unix === "string" ? row.date_released_unix : void 0
+        );
+        items.push({
+          provider: this.name,
+          title,
+          url: urlResolved,
+          sourceType: "magnet",
+          sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : void 0,
+          seeders,
+          updatedAt,
+          channel: "eztv"
+        });
+      }
+      const hasMorePages = totalCount > page * 100 && rows.length >= 100;
+      const needOlderSeasons = targetMinSeason !== void 0 && (!Number.isFinite(minSeasonSeen) || targetMinSeason < minSeasonSeen);
+      if (!hasMorePages || !needOlderSeasons) {
+        break;
+      }
+    }
+    return items;
+  }
+};
+var KnabenProvider = class {
+  name = "knaben";
+  queryMode = "single-context";
+  producedSourceTypes = ["magnet"];
+  fetchImpl;
+  timeoutMs;
+  constructor(options = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  buildQueries(baseTitle, context) {
+    const queries = [baseTitle];
+    if (context?.season !== void 0 && context.season >= 1 && context.season <= 30) {
+      queries.push(`${baseTitle} S${padSeason2(context.season)}`);
+    } else if (context?.seasonFrom !== void 0 && context?.seasonTo !== void 0 && context.seasonTo >= context.seasonFrom) {
+      const span = context.seasonTo - context.seasonFrom + 1;
+      queries.push(`${baseTitle} COMPLETE`);
+      if (span <= 3) {
+        for (let s = context.seasonFrom; s <= context.seasonTo; s += 1) {
+          queries.push(`${baseTitle} S${padSeason2(s)}`);
+        }
+      } else {
+        const mid = Math.floor((context.seasonFrom + context.seasonTo) / 2);
+        queries.push(`${baseTitle} S${padSeason2(context.seasonFrom)}`);
+        if (mid !== context.seasonFrom) {
+          queries.push(`${baseTitle} S${padSeason2(mid)}`);
+        }
+      }
+    }
+    return Array.from(new Set(queries)).slice(0, MAX_KNABEN_QUERIES);
+  }
+  async queryOnce(query) {
+    const endpoint = "https://api.knaben.org/v1";
+    assertSafeOutboundUrl(endpoint, {
+      allowedExactHosts: ["api.knaben.org"],
+      allowedHostSuffixes: []
+    });
+    const res = await this.fetchImpl(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": "starfire-media-finder/1.3.0"
+      },
+      body: JSON.stringify({
+        search_field: "title",
+        query,
+        order_by: "seeders",
+        order_direction: "desc",
+        size: 30,
+        hide_unsafe: true,
+        hide_xxx: true
+      }),
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs)
+    });
+    assertNoRedirect("Knaben", res);
+    if (!res.ok) {
+      throw new Error(`Knaben returned HTTP ${res.status}`);
+    }
+    const text = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES);
+    const payload = JSON.parse(text);
+    const hits = Array.isArray(payload.hits) ? payload.hits : [];
+    const items = [];
+    for (const hit of hits) {
+      const title = typeof hit.title === "string" ? hit.title.trim() : "";
+      if (!title) continue;
+      const hash = isValidInfoHash(typeof hit.hash === "string" ? hit.hash : void 0);
+      const magnet = isValidMagnetUrl(typeof hit.magnetUrl === "string" ? hit.magnetUrl : void 0) ?? (hash ? buildMagnetUri(hash, title) : void 0);
+      if (!magnet) continue;
+      const sizeBytes = parsePositiveInt(hit.bytes);
+      const liveSeeders = parsePositiveInt(hit.liveSeeders);
+      const seeders = liveSeeders ?? parsePositiveInt(hit.seeders);
+      const dateStr = typeof hit.date === "string" ? hit.date.slice(0, 10) : void 0;
+      items.push({
+        provider: this.name,
+        title,
+        url: magnet,
+        sourceType: "magnet",
+        sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : void 0,
+        seeders,
+        updatedAt: dateStr,
+        channel: typeof hit.tracker === "string" ? hit.tracker : "knaben"
+      });
+    }
+    return items;
+  }
+  async search(keywords, context) {
+    const baseTitle = pickLatinTitle(keywords, context);
+    if (!baseTitle) return [];
+    const queries = this.buildQueries(baseTitle, context);
+    if (queries.length === 1) {
+      return this.queryOnce(queries[0]);
+    }
+    const settled = await Promise.allSettled(queries.map((q) => this.queryOnce(q)));
+    const items = [];
+    let firstError;
+    let successCount = 0;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        successCount += 1;
+        items.push(...s.value);
+      } else if (!firstError) {
+        firstError = s.reason;
+      }
+    }
+    if (successCount === 0 && firstError) {
+      throw firstError;
+    }
+    return items;
+  }
+};
+var NyaaRssProvider = class {
+  name = "nyaa";
+  queryMode = "single-context";
+  producedSourceTypes = ["magnet"];
+  fetchImpl;
+  timeoutMs;
+  constructor(options = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  async search(keywords, context) {
+    const mediaType = context?.mediaType ?? "unknown";
+    if (mediaType !== "anime" && mediaType !== "unknown" && !hasJapaneseOrAnimeSignal(keywords, context)) {
+      return [];
+    }
+    const q = pickLatinTitle(keywords, context);
+    if (!q) return [];
+    const url = `https://nyaa.si/?page=rss&q=${encodeURIComponent(q)}&c=1_0&f=0&s=seeders&o=desc`;
+    assertSafeOutboundUrl(url, {
+      allowedExactHosts: ["nyaa.si"],
+      allowedHostSuffixes: []
+    });
+    const res = await this.fetchImpl(url, {
+      method: "GET",
+      headers: { Accept: "application/rss+xml, application/xml, text/xml", "User-Agent": "starfire-media-finder/1.3.0" },
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs)
+    });
+    assertNoRedirect("Nyaa RSS", res);
+    if (!res.ok) {
+      throw new Error(`Nyaa RSS returned HTTP ${res.status}`);
+    }
+    const xml = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES);
+    const items = [];
+    const blocks = xml.match(/<item>[\s\S]*?<\/item>/gi) ?? [];
+    for (const block of blocks.slice(0, MAX_RSS_ITEMS)) {
+      const title = extractXmlTag(block, "title");
+      const hash = isValidInfoHash(extractXmlTag(block, "nyaa:infoHash"));
+      if (!title || !hash) continue;
+      const seeders = parsePositiveInt(extractXmlTag(block, "nyaa:seeders"));
+      const sizeRaw = extractXmlTag(block, "nyaa:size");
+      const sizeBytes = parseHumanSizeToBytes(sizeRaw);
+      const pubDate = extractXmlTag(block, "pubDate");
+      let updatedAt;
+      if (pubDate) {
+        const ms = Date.parse(pubDate);
+        if (Number.isFinite(ms)) updatedAt = new Date(ms).toISOString().slice(0, 10);
+      }
+      items.push({
+        provider: this.name,
+        title,
+        url: buildMagnetUri(hash, title),
+        sourceType: "magnet",
+        sizeBytes,
+        seeders,
+        updatedAt,
+        channel: "nyaa"
+      });
+    }
+    return items;
+  }
+};
+var MikanRssProvider = class {
+  name = "mikan";
+  queryMode = "single-context";
+  producedSourceTypes = ["magnet"];
+  fetchImpl;
+  timeoutMs;
+  constructor(options = {}) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+  async search(keywords, context) {
+    const mediaType = context?.mediaType ?? "unknown";
+    if (mediaType === "movie") return [];
+    const cjkQuery = pickCjkTitle(keywords, context);
+    if (!cjkQuery) return [];
+    if (mediaType === "tv" && !hasJapaneseOrAnimeSignal(keywords, context)) {
+      return [];
+    }
+    const url = `https://mikanani.me/RSS/Search?searchstr=${encodeURIComponent(cjkQuery)}`;
+    assertSafeOutboundUrl(url, {
+      allowedExactHosts: ["mikanani.me"],
+      allowedHostSuffixes: []
+    });
+    const res = await this.fetchImpl(url, {
+      method: "GET",
+      headers: { Accept: "application/rss+xml, application/xml, text/xml", "User-Agent": "starfire-media-finder/1.3.0" },
+      redirect: "error",
+      signal: AbortSignal.timeout(this.timeoutMs)
+    });
+    assertNoRedirect("Mikan RSS", res);
+    if (!res.ok) {
+      throw new Error(`Mikan RSS returned HTTP ${res.status}`);
+    }
+    const xml = await readResponseTextWithLimit(res, MAX_RESPONSE_BYTES);
+    const items = [];
+    const blocks = xml.match(/<item>[\s\S]*?<\/item>/gi) ?? [];
+    for (const block of blocks.slice(0, MAX_RSS_ITEMS)) {
+      const title = extractXmlTag(block, "title");
+      const link = extractXmlTag(block, "link") ?? "";
+      const enclosureMatch = block.match(/<enclosure[^>]*\burl=["']([^"']+)["'][^>]*>/i);
+      const enclosureUrl = enclosureMatch?.[1] ?? "";
+      const hashMatch = link.match(/\/Episode\/([a-fA-F0-9]{40})/i) ?? enclosureUrl.match(/\/([a-fA-F0-9]{40})\.torrent/i);
+      const hash = isValidInfoHash(hashMatch?.[1]);
+      if (!title || !hash) continue;
+      const contentLength = extractXmlTag(block, "contentLength");
+      const lengthAttr = block.match(/<enclosure[^>]*\blength=["'](\d+)["']/i)?.[1];
+      const sizeBytes = parsePositiveInt(contentLength ?? lengthAttr);
+      const pubDate = extractXmlTag(block, "pubDate");
+      let updatedAt;
+      if (pubDate) {
+        const ms = Date.parse(pubDate);
+        if (Number.isFinite(ms)) updatedAt = new Date(ms).toISOString().slice(0, 10);
+      }
+      items.push({
+        provider: this.name,
+        title,
+        url: buildMagnetUri(hash, title),
+        sourceType: "magnet",
+        sizeBytes: sizeBytes && sizeBytes > 0 ? sizeBytes : void 0,
+        updatedAt,
+        channel: "mikan"
+      });
+    }
+    return items;
+  }
+};
+function createDirectMagnetProviders(fetchImpl, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const opts = { fetchImpl, timeoutMs };
+  return [
+    new KnabenProvider(opts),
+    new ApiBayProvider(opts),
+    new EztvProvider(opts),
+    new NyaaRssProvider(opts),
+    new MikanRssProvider(opts)
+  ];
+}
 
 // src/storage/series-folders.ts
 import { existsSync as existsSync4, mkdirSync as mkdirSync3, readFileSync as readFileSync3, renameSync as renameSync3, writeFileSync as writeFileSync3 } from "node:fs";
@@ -30149,9 +31062,11 @@ function formatCliMarkdownResults(result) {
     const ratingStr = meta.rating !== void 0 ? ` \xB7 \u2605 ${meta.rating}` : "";
     lines.push(`### \u{1F3AC} ${meta.title}${yearStr}${ratingStr}`);
     if (meta.originalTitle && meta.originalTitle !== meta.title) {
-      lines.push(`- **\u539F\u540D**: ${meta.originalTitle} \xB7 **\u6765\u6E90**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+      const imdbPart = meta.imdbId ? ` \xB7 **IMDB**: \`${meta.imdbId}\`` : "";
+      lines.push(`- **\u539F\u540D**: ${meta.originalTitle} \xB7 **\u6765\u6E90**: \`${meta.provider}\` (\`${meta.externalId}\`)${imdbPart}`);
     } else {
-      lines.push(`- **\u6765\u6E90**: \`${meta.provider}\` (\`${meta.externalId}\`)`);
+      const imdbPart = meta.imdbId ? ` \xB7 **IMDB**: \`${meta.imdbId}\`` : "";
+      lines.push(`- **\u6765\u6E90**: \`${meta.provider}\` (\`${meta.externalId}\`)${imdbPart}`);
     }
     if (meta.attribution) {
       lines.push(`- *${meta.attribution}*`);
@@ -30163,6 +31078,10 @@ function formatCliMarkdownResults(result) {
     lines.push(
       `- **\u5E76\u53D1\u68C0\u7D22\u8BCD (${result.searchedKeywords.length})**: ${result.searchedKeywords.map((k) => formatInlineCode(k, 80)).join(" \xB7 ")}`
     );
+  }
+  if (result.providerStats && result.providerStats.length > 0) {
+    const statText = result.providerStats.map((s) => `${formatInlineCode(s.provider, 40)}(${s.rawCount})`).join(" \xB7 ");
+    lines.push(`- **\u6765\u6E90\u53EC\u56DE**: ${statText}`);
   }
   if (result.rememberedFolders && result.rememberedFolders.length > 0) {
     const folderSummary = result.rememberedFolders.map((f) => {
@@ -30226,10 +31145,11 @@ function formatCliMarkdownResults(result) {
   lines.push("| :---: | :---: | :--- | :--- | :---: | :---: | :--- |");
   for (const c of result.candidates) {
     const tags = [...c.resolutionTags, ...c.subtitleTags].join(" / ") || "-";
+    const sizeText = typeof c.seeders === "number" ? `${c.sizeLabel} \xB7 \u{1F331}${c.seeders}` : c.sizeLabel;
     const riskBadge = c.riskLevel === "high" ? "\u{1F534} \u9AD8" : c.riskLevel === "medium" ? "\u{1F7E1} \u9700\u6838\u5BF9" : "\u{1F7E2} \u4F4E";
     const actionLabel = c.sourceType === "pan115" ? `\u8F6C\u5B58 115 \u5206\u4EAB${c.extractCode ? ` (\u7801:${c.extractCode})` : ""}` : c.recommendedChannel === "115" ? `\u63A8\u9001 115 \u79BB\u7EBF` : c.recommendedChannel === "baidu" ? `\u8F6C\u5B58\u767E\u5EA6${c.extractCode ? ` (\u7801:${c.extractCode})` : ""}` : "\u624B\u52A8\u6838\u5BF9";
     lines.push(
-      `| ${c.index} | \`${c.sourceType}\` | ${escapeMarkdownCell(c.title)} | ${escapeMarkdownCell(tags)} | ${escapeMarkdownCell(c.sizeLabel)} | ${riskBadge} | ${escapeMarkdownCell(actionLabel)} |`
+      `| ${c.index} | \`${c.sourceType}\` | ${escapeMarkdownCell(c.title)} | ${escapeMarkdownCell(tags)} | ${escapeMarkdownCell(sizeText)} | ${riskBadge} | ${escapeMarkdownCell(actionLabel)} |`
     );
   }
   lines.push("\n**\u5019\u9009\u5F15\u7528\u7D22\u5F15\uFF08\u53EF\u76F4\u63A5\u6309\u7F16\u53F7\u6216\u94FE\u63A5\u8F6C\u5B58\uFF09**\uFF1A");
@@ -30237,8 +31157,9 @@ function formatCliMarkdownResults(result) {
     const codeSuffix = c.extractCode ? ` \xB7 \u7801: \`${c.extractCode}\`` : "";
     const confSuffix = c.seasonConfidence && c.seasonConfidence !== "explicit" ? ` \xB7 \u5B63\u6570\u7F6E\u4FE1: \`${c.seasonConfidence}\`` : "";
     const filePreview = c.fileNames && c.fileNames.length > 0 ? ` \xB7 \u76EE\u5F55/\u6587\u4EF6: ${c.fileNames.slice(0, 3).map((n) => formatInlineCode(n, 90)).join(", ")}` : "";
+    const safeUrl = Array.from(c.url, (ch) => ch.charCodeAt(0) <= 32 || ch.charCodeAt(0) === 127 ? "" : ch).join("");
     lines.push(
-      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${c.url}${codeSuffix}${confSuffix}${filePreview}`
+      `- \`#${c.index}\` (\`${c.sourceType}\`, id:\`${c.id}\`): ${safeUrl}${codeSuffix}${confSuffix}${filePreview}`
     );
   }
   const flagged = result.candidates.filter((c) => c.riskReasons.length > 0);
@@ -30647,6 +31568,7 @@ function renderResultsCardHtml(initialPayload) {
         if (meta && meta.originalTitle && meta.originalTitle !== meta.title) subParts.push(meta.originalTitle);
         if (meta && meta.year) subParts.push(String(meta.year));
         if (meta && typeof meta.rating === "number") subParts.push("\u2605 " + meta.rating);
+        if (meta && meta.imdbId) subParts.push("IMDB: " + meta.imdbId);
         if (meta && meta.provider) subParts.push("\u6765\u6E90: " + meta.provider);
 
         const posterHtml = meta && meta.posterUrl
@@ -30659,6 +31581,15 @@ function renderResultsCardHtml(initialPayload) {
 
         const demoBanner = data.usedDemoMode
           ? '<div class="banner">\u5F53\u524D\u542F\u7528\u4E86\u6F14\u793A\u6A21\u5F0F\uFF08STARFIRE_PANSOU_MODE=demo\uFF09\u3002\u79FB\u9664\u8BE5\u914D\u7F6E\u5373\u53EF\u81EA\u52A8\u5207\u6362\u81F3\u5185\u7F6E\u6309\u9700 PanSou CLI\uFF08\u514D Docker\uFF09\u3002</div>'
+          : '';
+
+        const statsBanner = Array.isArray(data.providerStats) && data.providerStats.length
+          ? '<div class="meta-sub" style="margin-bottom:4px;overflow-wrap:anywhere;">\u6765\u6E90\u53EC\u56DE\uFF1A' +
+              data.providerStats.map(function (s) {
+                return '<span class="tag-chip" style="margin-right:6px;margin-bottom:4px;display:inline-block;">' +
+                  escapeHtml(s.provider) + ': ' + escapeHtml(String(s.rawCount)) + '</span>';
+              }).join("") +
+            '</div>'
           : '';
 
         const items = Array.isArray(data.candidates) ? data.candidates : [];
@@ -30761,6 +31692,9 @@ function renderResultsCardHtml(initialPayload) {
                     '<span class="source-tag">' + escapeHtml(c.sourceType) + '</span>' +
                     '<span class="risk-tag ' + riskClass + '">' + riskLabel + '</span>' +
                     '<span class="tag-chip">' + escapeHtml(c.sizeLabel) + '</span>' +
+                    (typeof c.seeders === "number"
+                      ? '<span class="tag-chip">\u{1F331} ' + escapeHtml(String(c.seeders)) + '</span>'
+                      : '') +
                   '</div>' +
                   '<h3 class="item-title">' + escapeHtml(c.title) + '</h3>' +
                   '<div class="item-tags">' + chips + '</div>' +
@@ -30786,6 +31720,7 @@ function renderResultsCardHtml(initialPayload) {
           '</section>' +
           metaWarnBanner +
           demoBanner +
+          statsBanner +
           '<div id="status-toast" class="status-toast"></div>' +
           seasonsHtml +
           listHtml;
@@ -30879,7 +31814,7 @@ function renderResultsCardHtml(initialPayload) {
 
       sendMcpAppRequest("ui/initialize", {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "starfire-media-finder-ui", version: "1.2.1" },
+        appInfo: { name: "starfire-media-finder-ui", version: "1.3.0" },
         appCapabilities: {}
       });
 
@@ -30947,6 +31882,11 @@ function createMediaFinderServer(deps = {}) {
         })
       );
     }
+    if (cfg.enableDirectMagnetProviders) {
+      configured.push(
+        ...createDirectMagnetProviders(fetchImpl, Math.min(cfg.httpTimeoutMs, 1e4))
+      );
+    }
     return configured.length > 0 ? configured : [new DemoFixtureProvider()];
   }
   function getActiveConfig() {
@@ -30966,7 +31906,10 @@ function createMediaFinderServer(deps = {}) {
       pansouTimeoutMs: fileCfg.pansouTimeoutMs ?? deps.config.pansouTimeoutMs,
       pansouIdleTtlMs: fileCfg.pansouIdleTtlMs ?? deps.config.pansouIdleTtlMs,
       pansouEnabledPlugins: fileCfg.pansouEnabledPlugins ?? deps.config.pansouEnabledPlugins,
+      pansouChannels: fileCfg.pansouChannels ?? deps.config.pansouChannels,
       pansouProxy: fileCfg.pansouProxy ?? deps.config.pansouProxy,
+      defaultSourceFilter: fileCfg.defaultSourceFilter ?? deps.config.defaultSourceFilter,
+      enableDirectMagnetProviders: fileCfg.enableDirectMagnetProviders ?? deps.config.enableDirectMagnetProviders,
       customSearchProviders: fileCfg.customSearchProviders ?? deps.config.customSearchProviders,
       pan115DefaultCid: mergedCid,
       pan115RootConfigured: mergedConfigured,
@@ -31180,7 +32123,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
   }
   const server = new McpServer({
     name: "starfire-media-finder",
-    version: "1.2.1"
+    version: "1.3.0"
   });
   server.resource(
     "media-results-card",
@@ -31256,12 +32199,17 @@ ${JSON.stringify(fallbackPayload, null, 2)}
       ),
       preferredResolution: external_exports.enum(["4K", "1080p", "720p", "REMUX", "HDR"]).optional(),
       sourceFilter: external_exports.array(external_exports.enum(["pan115", "baidu", "magnet", "ed2k", "quark", "other"])).optional(),
-      maxResults: external_exports.number().int().min(1).max(30).optional(),
+      maxResults: external_exports.number().int().min(1).max(50).optional(),
+      forceRefresh: external_exports.boolean().optional().describe("Force bypassing provider cache for fresh recall."),
       allowNiche: external_exports.boolean().optional()
     },
     async (args) => {
       try {
         const activeCfg = getActiveConfig();
+        const effectiveArgs = {
+          ...args,
+          sourceFilter: args.sourceFilter ?? activeCfg.defaultSourceFilter
+        };
         const activeAggregator = deps.config || deps.providers ? searchAggregator : new SearchAggregator(metadataService, buildProvidersFromConfig(activeCfg), pan115Inspector);
         const buildLookup = (metadata, intent) => ({
           externalId: metadata?.externalId,
@@ -31274,7 +32222,7 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             ...metadata?.aliases ?? []
           ]
         });
-        const result = await activeAggregator.search(args, {
+        const result = await activeAggregator.search(effectiveArgs, {
           lookupRememberedFolders: (metadata, intent) => seriesFolderStore.findAllForSeries(buildLookup(metadata, intent)),
           lookupAllRememberedFolders: (metadata, intent) => seriesFolderStore.listAllForSeries(buildLookup(metadata, intent)).map((e) => ({
             seasonNumber: e.seasonNumber,
@@ -32655,6 +33603,9 @@ ${JSON.stringify(safeResult, null, 2)}
           pansouBaseUrl: activeCfg.pansouBaseUrl ?? null,
           usingDemoMode: activeCfg.pansouMode === "demo",
           managedPanSou: managedPanSouRunner.getStatus(activeCfg),
+          directMagnetProvidersEnabled: activeCfg.pansouMode !== "demo" && activeCfg.enableDirectMagnetProviders,
+          defaultSourceFilter: activeCfg.defaultSourceFilter ?? null,
+          pansouChannelsCount: activeCfg.pansouChannels?.length ?? 0,
           nicheProviderEnabled: config2.enableNicheProvider,
           bangumiUserAgent: config2.bangumiUserAgent
         },

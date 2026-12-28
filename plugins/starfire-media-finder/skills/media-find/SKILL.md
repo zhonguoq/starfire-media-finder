@@ -20,12 +20,13 @@ Do **not** invoke any `media-finder` MCP tool if the user is asking about code, 
 
 ## Step-by-Step Procedure
 
-1. **Semantic Intent Parsing & Multi-Season Concurrent Recall (Read-Only)**:
+1. **Semantic Intent Parsing & Multi-Engine Concurrent Recall (Read-Only)**:
    - Before calling `search_media_resources`, **YOU (the Main Agent)** parse the user's natural-language request semantically and extract structured parameters:
-     - `canonicalTitle` (official Chinese/English title), `aliases` (short names, original title, romaji)
+     - `canonicalTitle` (official Chinese/English title), `aliases` (short names, original English/romaji title — helps direct magnet engines like Knaben/ApiBay/Nyaa find Western shows & anime)
      - `mediaType`, `year`, `season` (single season), OR `seasonFrom`/`seasonTo` (multi-season range), `episodeFrom`/`episodeTo` (incremental catch-up), `preferredResolution`
-     - **`searchKeywords` (2–5 keywords for multi-season / multi-alias concurrent recall)**: e.g., for `"我想看Re:从零开始的异世界生活 第一季到第四季"`, pass `["Re:从零开始的异世界生活 第一季", "Re:从零开始的异世界生活 第二季", "Re:从零开始的异世界生活 第三季", "Re:从零开始的异世界生活 第四季", "Re:从零开始的异世界生活 OVA"]`. Single-movie queries may pass 1–2 aliases.
-   - Call `search_media_resources` with those structured params. After results return, **carefully inspect every candidate's `title`, top-level `fileNames` preview, `inferredSeasons`, `seasonConfidence`, and `rememberedFolders`** before proposing directory routing:
+     - **`sourceFilter`**: When the user states they only use 115 (or have no Baidu/Quark), pass `sourceFilter: ["pan115", "magnet", "ed2k"]` so PanSou focuses on 115-compatible channels (`cloud_types`) and skips non-matching sources.
+     - **`searchKeywords` (2–5 keywords for multi-season / multi-alias concurrent recall)**: e.g., for `"我想看Re:从零开始的异世界生活 第一季到第四季"`, pass `["Re:从零开始的异世界生活 第一季", "Re:从零开始的异世界生活 第二季", "Re:从零开始的异世界生活 第三季", "Re:从零开始的异世界生活 第四季", "Re:从零开始的异世界生活 OVA"]`. For Western multi-season shows (e.g., `"盖比的娃娃屋第一到第八季"`), include both Chinese & English titles (e.g., `["盖比的娃娃屋", "Gabbys Dollhouse"]`) alongside `seasonFrom: 1, seasonTo: 8`.
+   - Call `search_media_resources` with those structured params. Starfire automatically enriches TMDB `imdbId` and queries built-in PanSou **plus** zero-Docker direct magnet/anime providers (`Knaben`, `ApiBay`, `EZTV`, `Nyaa`, `Mikan`) concurrently with multi-season round-robin diversity and low-hit fallback recall. After results return, **carefully inspect every candidate's `title`, `seeders`, top-level `fileNames` preview, `inferredSeasons`, `seasonConfidence`, `providerStats`, and `rememberedFolders`** before proposing directory routing:
      - Do **not** blindly trust regex grouping when `seasonConfidence` is `"inferred_default"` or `"ambiguous"`; verify actual subtitle/season wording inside `title` and `fileNames` (e.g., anime subtitle-only seasons like `"冰结之绊"`, `"王选篇"`, `"袭击篇"` or `"第二期"`).
      - Default directory convention for OVA / SP / OAD / 剧场版 / 番外 / 总集篇 is **`/<剧名>/Specials`** (`seasonNumber: 0`, `folderKind: "specials"`), matching Plex / Emby / Jellyfin / Infuse.
    - If the title is ambiguous or the user only wants metadata/aliases first, call `resolve_media_metadata`.

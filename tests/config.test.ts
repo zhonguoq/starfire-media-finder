@@ -53,9 +53,22 @@ describe("REQ-02 & REQ-06: Runtime non-secret config.json & timeout defaults", (
       expect(defaults.pansouAutoDownload).toBe(true);
       expect(defaults.pansouReleaseRepo).toBe("zhonguoq/starfire-media-finder");
       expect(defaults.pansouReleaseTag).toBe("pansou-bin-latest");
+      expect(defaults.enableDirectMagnetProviders).toBe(true);
+      expect(defaults.defaultSourceFilter).toBeUndefined();
+      expect(defaults.pansouChannels).toBeUndefined();
       expect(defaults.pan115DefaultRemoteAccess).toBe("local");
       expect(defaults.pan115RootConfigured).toBe(false);
       expect(defaults.pan115DefaultFolderLabel).toBe("/");
+
+      // REQ-23: sanitize defaultSourceFilter, pansouChannels, enableDirectMagnetProviders
+      const req23Env = loadConfig({
+        STARFIRE_DEFAULT_SOURCES: "pan115, magnet, invalid_source, ed2k",
+        STARFIRE_PANSOU_CHANNELS: "tg115_channel,bad-chan!,valid_chan2",
+        STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS: "false"
+      });
+      expect(req23Env.defaultSourceFilter).toEqual(["pan115", "magnet", "ed2k"]);
+      expect(req23Env.pansouChannels).toEqual(["tg115_channel", "valid_chan2"]);
+      expect(req23Env.enableDirectMagnetProviders).toBe(false);
 
       // Setting PANSOU_BASE_URL switches implicit default to remote; STARFIRE_PANSOU_MODE overrides explicitly
       expect(loadConfig({ PANSOU_BASE_URL: "http://127.0.0.1:8888" }).pansouMode).toBe("remote");

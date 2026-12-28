@@ -135,6 +135,29 @@ var ALLOWED_PROXY_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:", "socks
 var RELEASE_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 var RELEASE_TAG_RE = /^[A-Za-z0-9._-]+$/;
 var PLUGIN_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+var CHANNEL_NAME_RE = /^[A-Za-z0-9_]{2,64}$/;
+var VALID_SOURCE_TYPES = /* @__PURE__ */ new Set([
+  "pan115",
+  "baidu",
+  "magnet",
+  "ed2k",
+  "quark",
+  "other"
+]);
+function sanitizeSourceFilter(raw) {
+  const list = typeof raw === "string" ? raw.split(",").map((s) => s.trim().toLowerCase()) : Array.isArray(raw) ? raw.filter((x) => typeof x === "string").map((s) => s.trim().toLowerCase()) : null;
+  if (!list) return void 0;
+  const filtered = Array.from(
+    new Set(list.filter((s) => VALID_SOURCE_TYPES.has(s)))
+  );
+  return filtered.length > 0 ? filtered : void 0;
+}
+function sanitizePanSouChannels(raw) {
+  const list = typeof raw === "string" ? raw.split(",").map((s) => s.trim()) : Array.isArray(raw) ? raw.filter((x) => typeof x === "string").map((s) => s.trim()) : null;
+  if (!list) return void 0;
+  const filtered = Array.from(new Set(list.filter((s) => CHANNEL_NAME_RE.test(s)))).slice(0, 50);
+  return filtered.length > 0 ? filtered : void 0;
+}
 function isValidReleaseRepo(raw) {
   const trimmed = raw?.trim() ?? "";
   if (!RELEASE_REPO_RE.test(trimmed)) return false;
@@ -179,7 +202,7 @@ function sanitizeEnabledPlugins(raw) {
 function buildBangumiUserAgent(env = process.env) {
   const devId = (env.BANGUMI_DEV_ID || "starfire-dev").trim();
   const appName = (env.BANGUMI_APP_NAME || "starfire-media-finder").trim();
-  const version = (env.BANGUMI_APP_VERSION || "1.2.1").trim();
+  const version = (env.BANGUMI_APP_VERSION || "1.3.0").trim();
   const appUrl = (env.BANGUMI_APP_URL || "https://github.com/starfire-dev/media-seacher-starfire").trim();
   return `${devId}/${appName}/${version} (${appUrl})`;
 }
@@ -198,7 +221,10 @@ function readRuntimeFileConfig(dataDir) {
       pansouReleaseTag: typeof raw.pansouReleaseTag === "string" && isValidReleaseTag(raw.pansouReleaseTag) ? raw.pansouReleaseTag.trim() : void 0,
       pansouIdleTtlMs: typeof raw.pansouIdleTtlMs === "number" && Number.isFinite(raw.pansouIdleTtlMs) && raw.pansouIdleTtlMs >= 0 ? raw.pansouIdleTtlMs : void 0,
       pansouEnabledPlugins: sanitizeEnabledPlugins(raw.pansouEnabledPlugins),
+      pansouChannels: sanitizePanSouChannels(raw.pansouChannels),
       pansouProxy: typeof raw.pansouProxy === "string" ? sanitizePanSouProxyUrl(raw.pansouProxy) : void 0,
+      defaultSourceFilter: sanitizeSourceFilter(raw.defaultSourceFilter),
+      enableDirectMagnetProviders: typeof raw.enableDirectMagnetProviders === "boolean" ? raw.enableDirectMagnetProviders : void 0,
       customSearchProviders: Array.isArray(raw.customSearchProviders) ? raw.customSearchProviders.filter((x) => typeof x === "string").map((x) => x.trim()).filter(Boolean) : void 0,
       enableNicheProvider: typeof raw.enableNicheProvider === "boolean" ? raw.enableNicheProvider : void 0,
       nicheProviderUrl: typeof raw.nicheProviderUrl === "string" ? raw.nicheProviderUrl.trim() || void 0 : void 0,
@@ -240,6 +266,9 @@ function loadConfig(env = process.env) {
   const envIdleTtl = rawEnvIdleTtl !== void 0 && rawEnvIdleTtl !== "" ? Number(rawEnvIdleTtl) : void 0;
   const pansouIdleTtlMs = envIdleTtl !== void 0 && Number.isFinite(envIdleTtl) && envIdleTtl >= 0 ? envIdleTtl : fileCfg.pansouIdleTtlMs ?? 9e4;
   const pansouEnabledPlugins = sanitizeEnabledPlugins(env.STARFIRE_PANSOU_ENABLED_PLUGINS) ?? fileCfg.pansouEnabledPlugins;
+  const pansouChannels = sanitizePanSouChannels(env.STARFIRE_PANSOU_CHANNELS) ?? fileCfg.pansouChannels;
+  const defaultSourceFilter = sanitizeSourceFilter(env.STARFIRE_DEFAULT_SOURCES) ?? fileCfg.defaultSourceFilter;
+  const enableDirectMagnetProviders = env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS !== void 0 ? env.STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS.trim().toLowerCase() !== "false" : fileCfg.enableDirectMagnetProviders ?? true;
   const pansouProxy = sanitizePanSouProxyUrl(env.STARFIRE_PANSOU_PROXY) ?? fileCfg.pansouProxy ?? sanitizePanSouProxyUrl(
     env.ALL_PROXY ?? env.all_proxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy
   );
@@ -253,8 +282,11 @@ function loadConfig(env = process.env) {
     pansouReleaseTag,
     pansouIdleTtlMs,
     pansouEnabledPlugins,
+    pansouChannels,
     pansouProxy,
     pansouAutoDownload,
+    defaultSourceFilter,
+    enableDirectMagnetProviders,
     customSearchProviders,
     bangumiUserAgent: buildBangumiUserAgent(env),
     enableNicheProvider: env.STARFIRE_ENABLE_NICHE_PROVIDER !== void 0 ? env.STARFIRE_ENABLE_NICHE_PROVIDER === "true" : Boolean(fileCfg.enableNicheProvider),
@@ -995,7 +1027,11 @@ function buildPanSouChildEnv(options) {
   childEnv.CACHE_ENABLED = "true";
   childEnv.CACHE_PATH = options.cacheDir;
   childEnv.ASYNC_PLUGIN_ENABLED = "true";
+  childEnv.PLUGIN_TIMEOUT = "15";
   childEnv.ENABLED_PLUGINS = plugins.join(",");
+  if (options.channels && options.channels.length > 0) {
+    childEnv.CHANNELS = options.channels.join(",");
+  }
   if (options.proxyUrl) {
     childEnv.PROXY = options.proxyUrl;
   }
@@ -1135,6 +1171,7 @@ var ManagedPanSouRunner = class {
         port,
         cacheDir: ensured.paths.cacheDir,
         enabledPlugins: plugins,
+        channels: cfg.pansouChannels,
         proxyUrl: cfg.pansouProxy
       });
       const proc = spawn(ensured.binaryPath, [], {

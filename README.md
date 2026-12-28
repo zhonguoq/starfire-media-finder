@@ -72,7 +72,15 @@ agy plugin uninstall starfire-media-finder
 
 ## 在新插件开发仓库中复用本开发审查模式
 
+`kits/evidence-dev-kit` 已拆分为独立开源仓库（通过 Git Submodule 引入）：[`zhonguoq/evidence-dev-kit`](https://github.com/zhonguoq/evidence-dev-kit)。
+
 ```bash
+# 拉取本仓库时一并初始化 dev kit submodule
+git clone --recurse-submodules https://github.com/zhonguoq/starfire-media-finder.git
+# 或在已有本地仓库中补拉 submodule：
+git submodule update --init --recursive
+
+# 在任意新插件开发仓库中复用该开发审查与零重启热重载套件
 node kits/evidence-dev-kit/scripts/bootstrap-dev-repo.mjs /path/to/your-new-plugin-repo
 ```
 

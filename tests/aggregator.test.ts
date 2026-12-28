@@ -882,4 +882,219 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     expect(md).not.toContain("` [bad]");
     expect(md).toContain("a' [fake](https://evil.example) ' b");
   });
+
+  it("REQ-23: matches apostrophe titles ('Gabby's Dollhouse' vs 'Gabbys.Dollhouse'), keeps S01-S08 diversity over S14, passes cloud_types, skips non-matching providers, reports providerStats, and triggers low-hit fallback", async () => {
+    const { computeTitleSimilarity } = await import("../src/search/filter.js");
+    const { mapSourceFilterToPanSouCloudTypes, selectPanSouKeywords } = await import("../src/search/pansou.js");
+
+    expect(
+      computeTitleSimilarity("Gabbys.Dollhouse.S01.COMPLETE.720p.NF.WEBRip.x264-GalaxyTV", ["Gabby's Dollhouse"])
+    ).toBe(1.0);
+    // Digit boundary protection must stay intact
+    expect(computeTitleSimilarity("［沙丘2021］4K HDR", ["沙丘2"])).toBeLessThan(1.0);
+
+    expect(mapSourceFilterToPanSouCloudTypes(["pan115", "magnet", "ed2k"])).toEqual(["115", "magnet", "ed2k"]);
+    expect(selectPanSouKeywords(["盖比的娃娃屋", "Gabbys Dollhouse", "Extra"])).toEqual([
+      "盖比的娃娃屋",
+      "Gabbys Dollhouse"
+    ]);
+    expect(selectPanSouKeywords(["沙丘2", "沙丘 2024"])).toEqual(["沙丘2"]);
+
+    // Verify cloud_types pass-through, single-context provider called ONCE, non-matching provider skipped,
+    // and multi-season round-robin ensures S01-S08 are NOT crowded out by high-seeder S14 episodes
+    let singleContextCalls = 0;
+    let baiduOnlyCalled = false;
+    let seenCloudTypes: string[] | undefined;
+
+    const fakeMeta = {
+      resolve: async () => ({
+        intent: {
+          rawQuery: "盖比的娃娃屋第一到第八季",
+          cleanedTitle: "盖比的娃娃屋",
+          mediaType: "tv" as const,
+          seasonFrom: 1,
+          seasonTo: 8
+        },
+        primary: {
+          provider: "tmdb" as const,
+          externalId: "tmdb:tv:112640",
+          imdbId: "tt9165438",
+          mediaType: "tv" as const,
+          title: "盖比的娃娃屋",
+          originalTitle: "Gabby's Dollhouse",
+          aliases: ["盖比的娃娃屋", "Gabby's Dollhouse"],
+          overview: ""
+        },
+        warnings: []
+      })
+    } as unknown as MetadataService;
+
+    const pansouLike: SearchProvider = {
+      name: "pansou-mock",
+      async search(_kws, ctx) {
+        seenCloudTypes = ctx?.cloudTypes;
+        return [];
+      }
+    };
+    const baiduOnly: SearchProvider = {
+      name: "baidu-only",
+      producedSourceTypes: ["baidu"],
+      async search() {
+        baiduOnlyCalled = true;
+        return [];
+      }
+    };
+    const directMagnet: SearchProvider = {
+      name: "direct-magnet",
+      queryMode: "single-context",
+      producedSourceTypes: ["magnet"],
+      async search() {
+        singleContextCalls += 1;
+        const items: RawProviderItem[] = [];
+        // 15 noisy high-seeder S14 episodes (out of range!)
+        for (let ep = 1; ep <= 15; ep += 1) {
+          items.push({
+            provider: "direct-magnet",
+            title: `Gabbys Dollhouse S14E${String(ep).padStart(2, "0")} 1080p`,
+            url: `magnet:?xt=urn:btih:14${String(ep).padStart(38, "0")}`,
+            sourceType: "magnet",
+            seeders: 200
+          });
+        }
+        // Complete packs for S01..S08 (in range!)
+        for (let s = 1; s <= 8; s += 1) {
+          items.push({
+            provider: "direct-magnet",
+            title: `Gabbys.Dollhouse.S${String(s).padStart(2, "0")}.COMPLETE.720p`,
+            url: `magnet:?xt=urn:btih:00${String(s).padStart(38, "0")}`,
+            sourceType: "magnet",
+            seeders: 15
+          });
+        }
+        return items;
+      }
+    };
+
+    const agg = new SearchAggregator(fakeMeta, [pansouLike, baiduOnly, directMagnet]);
+    const res = await agg.search({
+      query: "盖比的娃娃屋第一到第八季",
+      searchKeywords: ["盖比的娃娃屋", "Gabbys Dollhouse"],
+      sourceFilter: ["pan115", "magnet", "ed2k"],
+      maxResults: 10
+    });
+
+    expect(baiduOnlyCalled).toBe(false);
+    expect(singleContextCalls).toBe(1);
+    expect(seenCloudTypes).toEqual(["115", "magnet", "ed2k"]);
+    expect(res.providerStats?.find((s) => s.provider === "direct-magnet")?.rawCount).toBe(23);
+    // All 8 requested seasons S01..S08 must be present in top 10 despite 15 high-seeder S14 items!
+    for (let s = 1; s <= 8; s += 1) {
+      expect(res.candidates.some((c) => c.title.includes(`S${String(s).padStart(2, "0")}`))).toBe(true);
+    }
+
+    const md = formatCliMarkdownResults(res);
+    expect(md).toContain("`tt9165438`");
+    expect(md).toContain("**来源召回**");
+    expect(md).toContain("direct-magnet");
+    expect(md).toContain("🌱15");
+
+    // Low-hit fallback recall retries PanSou once with forceRefresh=true
+    let fallbackAttempts = 0;
+    const fallbackProvider: SearchProvider = {
+      name: "pansou-retry",
+      async search(kws, ctx) {
+        fallbackAttempts += 1;
+        if (ctx?.forceRefresh) {
+          return [
+            {
+              provider: "pansou-retry",
+              title: `${kws[0]} S01 COMPLETE 1080p`,
+              url: "https://115.com/s/swretry1",
+              sourceType: "pan115"
+            }
+          ];
+        }
+        return [];
+      }
+    };
+    const fallbackAgg = new SearchAggregator(fakeMeta, [fallbackProvider]);
+    const fbRes = await fallbackAgg.search({ query: "盖比的娃娃屋" });
+    expect(fallbackAttempts).toBe(2);
+    expect(fbRes.candidates).toHaveLength(1);
+
+    // Cycle 14 regressions:
+    // 1. Full-width colon '：' matches ASCII ':' in normalizeForComparison
+    expect(computeTitleSimilarity("Re:从零开始的异世界生活 第一季", ["Re：从零开始的异世界生活"])).toBe(1.0);
+    // 2. riskLevel === "high" COMPLETE pack must NOT beat a clean partial candidate in round-robin diversity
+    const rrRisk = filterAndRankCandidates(
+      [
+        {
+          provider: "m",
+          title: "Gabbys.Dollhouse.S01.COMPLETE.exe",
+          url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+          sourceType: "magnet",
+          seeders: 50
+        },
+        {
+          provider: "m",
+          title: "Gabbys.Dollhouse.S01E01.1080p",
+          url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+          sourceType: "magnet",
+          seeders: 5
+        },
+        {
+          provider: "m",
+          title: "Gabbys.Dollhouse.S02.COMPLETE.1080p",
+          url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333",
+          sourceType: "magnet",
+          seeders: 20
+        }
+      ],
+      {
+        intent: {
+          rawQuery: "Gabby S01-S02",
+          cleanedTitle: "Gabby's Dollhouse",
+          mediaType: "tv",
+          seasonFrom: 1,
+          seasonTo: 2
+        },
+        metadata: null,
+        maxResults: 2
+      }
+    );
+    expect(rrRisk.candidates.some((c) => c.title.includes("S01E01"))).toBe(true);
+    expect(rrRisk.candidates.some((c) => c.title.includes(".exe"))).toBe(false);
+
+    // 3. Newline control chars in c.url are stripped in CLI Markdown output
+    const safeMd = formatCliMarkdownResults({
+      intent: { rawQuery: "x", cleanedTitle: "x", mediaType: "movie" },
+      metadata: null,
+      metadataWarnings: [],
+      candidates: [
+        {
+          id: "u1",
+          index: 1,
+          title: "x",
+          url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n[evil](https://phish.test)",
+          sourceType: "magnet",
+          provider: "m",
+          sizeLabel: "1 GB",
+          resolutionTags: [],
+          subtitleTags: [],
+          similarityScore: 1,
+          rankScore: 1,
+          riskLevel: "medium",
+          riskReasons: [],
+          requiresManualConfirmation: true,
+          recommendedChannel: "115"
+        }
+      ],
+      seasonGroups: [],
+      totalRawCount: 1,
+      filteredOutCount: 0,
+      providerErrors: [],
+      usedDemoMode: false
+    });
+    expect(safeMd).not.toContain("\n[evil]");
+  });
 });

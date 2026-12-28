@@ -1,11 +1,77 @@
 import { assertSafeOutboundUrl } from "../security/ssrf.js";
 import type { FetchLike } from "../metadata/tmdb.js";
-import type { RawProviderItem, ResourceSourceType } from "../types.js";
+import type { MediaType, RawProviderItem, ResourceSourceType } from "../types.js";
+
+export interface SearchProviderContext {
+  imdbId?: string;
+  mediaType?: MediaType;
+  year?: number;
+  season?: number;
+  seasonFrom?: number;
+  seasonTo?: number;
+  canonicalTitle?: string;
+  originalTitle?: string;
+  aliases?: string[];
+  cloudTypes?: string[];
+  forceRefresh?: boolean;
+}
 
 export interface SearchProvider {
   readonly name: string;
   readonly isDemo?: boolean;
-  search(keywords: string[]): Promise<RawProviderItem[]>;
+  readonly queryMode?: "per-keyword" | "single-context";
+  readonly producedSourceTypes?: ResourceSourceType[];
+  search(keywords: string[], context?: SearchProviderContext): Promise<RawProviderItem[]>;
+}
+
+export function mapSourceFilterToPanSouCloudTypes(
+  sourceFilter?: ResourceSourceType[]
+): string[] | undefined {
+  if (!sourceFilter || sourceFilter.length === 0) return undefined;
+  const mapped: string[] = [];
+  for (const s of sourceFilter) {
+    if (s === "pan115") mapped.push("115");
+    else if (s === "baidu") mapped.push("baidu");
+    else if (s === "magnet") mapped.push("magnet");
+    else if (s === "ed2k") mapped.push("ed2k");
+    else if (s === "quark") mapped.push("quark");
+  }
+  const unique = Array.from(new Set(mapped));
+  return unique.length > 0 ? unique : undefined;
+}
+
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
+
+export function normalizeSearchKeyword(kw: string): string {
+  return kw
+    .replace(/['’`]/g, "")
+    .replace(/[:：]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Selects up to 2 distinct keywords for PanSou bilingual recall:
+ * always includes the primary keyword, plus at most 1 distinct opposite-script
+ * counterpart (e.g. CJK primary + Latin original title) so overseas magnet
+ * plugins (nyaa, thepiratebay) receive searchable English/romaji queries.
+ */
+export function selectPanSouKeywords(keywords: string[]): string[] {
+  const cleaned = keywords.map((k) => k.trim()).filter(Boolean);
+  if (cleaned.length === 0) return [];
+  const primary = cleaned[0]!;
+  const primaryHasCjk = CJK_CHAR_RE.test(primary);
+  const primaryNorm = normalizeSearchKeyword(primary).toLowerCase();
+
+  for (const alt of cleaned.slice(1)) {
+    const altHasCjk = CJK_CHAR_RE.test(alt);
+    if (altHasCjk === primaryHasCjk) continue;
+    const altClean = normalizeSearchKeyword(alt) || alt;
+    if (altClean.toLowerCase() !== primaryNorm) {
+      return [primary, altClean];
+    }
+  }
+  return [primary];
 }
 
 export interface PanSouProviderOptions {
@@ -155,9 +221,9 @@ export class PanSouProvider implements SearchProvider {
     this.timeoutMs = options.timeoutMs ?? 25_000;
   }
 
-  async search(keywords: string[]): Promise<RawProviderItem[]> {
-    const primaryKeyword = keywords[0]?.trim();
-    if (!primaryKeyword) return [];
+  async search(keywords: string[], context?: SearchProviderContext): Promise<RawProviderItem[]> {
+    const targetKeywords = selectPanSouKeywords(keywords);
+    if (targetKeywords.length === 0) return [];
 
     const endpoint = `${this.baseUrl}/api/search`;
     const parsedBase = new URL(this.baseUrl);
@@ -172,25 +238,55 @@ export class PanSouProvider implements SearchProvider {
       allowHttpForLocal: isExplicitLoopback
     });
 
-    const res = await this.fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        kw: primaryKeyword,
+    const queryOne = async (kw: string): Promise<RawProviderItem[]> => {
+      const body: Record<string, unknown> = {
+        kw,
         res: "merge"
-      }),
-      signal: AbortSignal.timeout(this.timeoutMs)
-    });
+      };
+      if (context?.cloudTypes && context.cloudTypes.length > 0) {
+        body.cloud_types = context.cloudTypes;
+      }
+      if (context?.forceRefresh) {
+        body.refresh = true;
+      }
+      const res = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs)
+      });
 
-    if (!res.ok) {
-      throw new Error(`PanSou API returned HTTP ${res.status}`);
+      if (!res.ok) {
+        throw new Error(`PanSou API returned HTTP ${res.status}`);
+      }
+
+      const payload = (await res.json()) as PanSouApiResponse;
+      return parsePanSouResponse(payload, this.name);
+    };
+
+    if (targetKeywords.length === 1) {
+      return queryOne(targetKeywords[0]!);
     }
 
-    const payload = (await res.json()) as PanSouApiResponse;
-    return parsePanSouResponse(payload, this.name);
+    const settled = await Promise.allSettled(targetKeywords.map((kw) => queryOne(kw)));
+    const items: RawProviderItem[] = [];
+    let firstError: unknown;
+    let successCount = 0;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        successCount += 1;
+        items.push(...s.value);
+      } else if (!firstError) {
+        firstError = s.reason;
+      }
+    }
+    if (successCount === 0 && firstError) {
+      throw firstError;
+    }
+    return items;
   }
 }
 
