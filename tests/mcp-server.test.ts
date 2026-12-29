@@ -1975,7 +1975,8 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
     ]);
     const posterUrl = "https://image.tmdb.org/t/p/w342/gabby_test.jpg";
     const store = new MemorySecretStore({ TMDB_API_KEY: "test-tmdb-key" });
-    let failPoster = false;
+    let posterFetchCount = 0;
+    let shouldFailPoster = false;
 
     const { server, pan115AuthManager } = createMediaFinderServer({
       secretStore: store,
@@ -2012,6 +2013,14 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       ],
       fetchImpl: async (url: string) => {
         if (url.includes("api.themoviedb.org/3/search/")) {
+          if (url.includes(encodeURIComponent("无海报片"))) {
+            return new Response(
+              JSON.stringify({
+                results: [{ id: 222222, title: "无海报片", original_title: "No Poster Film", poster_path: null }]
+              }),
+              { status: 200 }
+            );
+          }
           return new Response(
             JSON.stringify({
               results: [
@@ -2032,7 +2041,8 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
           return new Response(JSON.stringify({ imdb_id: "tt9165438" }), { status: 200 });
         }
         if (url === posterUrl) {
-          if (failPoster) throw new Error("CDN unreachable");
+          posterFetchCount += 1;
+          if (shouldFailPoster) throw new Error("CDN unreachable");
           return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
         }
         return new Response("{}", { status: 404 });
@@ -2066,7 +2076,7 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       const cardHtml = (cardRes.contents[0] as { text?: string })?.text ?? "";
       expect(cardHtml).toContain(`data:image/jpeg;base64,${fakeJpeg.toString("base64")}`);
 
-      // 3. resolve_media_metadata also returns native MCP image block
+      // 3. resolve_media_metadata also returns native MCP image block (reusing cached poster)
       const metaRes = await client.callTool({
         name: "resolve_media_metadata",
         arguments: { query: "盖比的娃娃屋" }
@@ -2075,9 +2085,72 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       expect(metaContent.length).toBe(2);
       expect(metaContent[1]?.type).toBe("image");
       expect(metaContent[1]?.mimeType).toBe("image/jpeg");
+      expect(posterFetchCount).toBe(1);
 
-      // 4. Poster CDN failure fails open (search still succeeds with text content only)
-      failPoster = true;
+      // 4. Sequential search with no poster clears lastSearchPoster so MCP App card does NOT serve stale Base64
+      await client.callTool({
+        name: "search_media_resources",
+        arguments: { query: "无海报片 电影" }
+      });
+      const cardRes2 = await client.readResource({ uri: RESULTS_CARD_RESOURCE_URI });
+      const cardHtml2 = (cardRes2.contents[0] as { text?: string })?.text ?? "";
+      expect(cardHtml2).toContain("const EMBEDDED_POSTER_DATA_URI = null;");
+      expect(cardHtml2).not.toContain(`data:image/jpeg;base64,${fakeJpeg.toString("base64")}`);
+
+      // 5. Demo mode skips remote poster fetching completely
+      let demoPosterFetched = false;
+      const demoSrv = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+          pansouMode: "demo",
+          enableDirectMagnetProviders: false,
+          customSearchProviders: [],
+          bangumiUserAgent: "starfire-dev/starfire-media-finder/1.3.0 (https://example.com)",
+          enableNicheProvider: false,
+          pan115DefaultCid: "0",
+          pan115RootConfigured: true,
+          pan115DefaultRemoteAccess: "local",
+          baiduDefaultTargetPath: "/StarfireDownloads",
+          metadataCacheTtlMs: 60000,
+          httpTimeoutMs: 5000,
+          pansouTimeoutMs: 5000,
+          keychainServiceName: "test-svc"
+        },
+        fetchImpl: async (url: string) => {
+          if (url.includes("api.themoviedb.org/3/search/")) {
+            return new Response(
+              JSON.stringify({
+                results: [{ id: 111474, name: "盖比的娃娃屋", original_name: "Gabby's Dollhouse", poster_path: "/gabby_test.jpg" }]
+              }),
+              { status: 200 }
+            );
+          }
+          if (url === posterUrl) {
+            demoPosterFetched = true;
+            return new Response(fakeJpeg, { status: 200 });
+          }
+          return new Response("{}", { status: 404 });
+        }
+      });
+      const [cTd, sTd] = InMemoryTransport.createLinkedPair();
+      const cd = new Client({ name: "starfire-poster-demo", version: "1.0.0" });
+      await Promise.all([demoSrv.server.connect(sTd), cd.connect(cTd)]);
+      try {
+        const demoRes = await cd.callTool({
+          name: "search_media_resources",
+          arguments: { query: "盖比的娃娃屋" }
+        });
+        expect(demoPosterFetched).toBe(false);
+        expect((demoRes.content as Array<{ type: string }>).map((c) => c.type)).toEqual(["text"]);
+      } finally {
+        await demoSrv.pan115AuthManager.closeActiveSession();
+        await cd.close();
+        await demoSrv.server.close();
+      }
+
+      // 6. Poster CDN failure fails open (search still succeeds with text content only)
+      shouldFailPoster = true;
       const failServer = createMediaFinderServer({
         secretStore: store,
         config: {
@@ -2120,7 +2193,10 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
               { status: 200 }
             );
           }
-          if (url === posterUrl) throw new Error("CDN unreachable");
+          if (url === posterUrl) {
+            if (shouldFailPoster) throw new Error("CDN unreachable");
+            return new Response(fakeJpeg, { status: 200 });
+          }
           return new Response("{}", { status: 404 });
         }
       });

@@ -1098,7 +1098,7 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     expect(safeMd).not.toContain("\n[evil]");
   });
 
-  it("Issue #1 (ADR-12): renders sanitized Markdown poster images, blocks unallowlisted poster URLs, and embeds validated Base64 data URIs in MCP App HTML card", () => {
+  it("Issue #1 (ADR-12): renders sanitized Markdown poster images, blocks unallowlisted poster URLs, embeds bound Base64 data URIs, and handles dynamic ui/notifications/tool-result updates without stale posters", async () => {
     const validPosterUrl = "https://image.tmdb.org/t/p/w342/gabby.jpg";
     const sampleResult = {
       intent: { rawQuery: "盖比的娃娃屋", cleanedTitle: "盖比的娃娃屋", mediaType: "tv" as const },
@@ -1106,7 +1106,7 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
         provider: "tmdb" as const,
         externalId: "tmdb:tv:111474",
         mediaType: "tv" as const,
-        title: "盖比的娃娃屋 [官方](测试)\n第二行",
+        title: "盖比的娃娃屋 [官方](测试)`code`\u0007\n第二行\\",
         originalTitle: "Gabby's Dollhouse",
         aliases: [],
         year: 2021,
@@ -1124,9 +1124,10 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
 
     const md = formatCliMarkdownResults(sampleResult);
     const imgLine = md.split("\n").find((l) => l.startsWith("![")) ?? "";
-    expect(imgLine).toBe(`![盖比的娃娃屋 官方测试 第二行](${validPosterUrl})`);
+    expect(imgLine).toBe(`![盖比的娃娃屋 官方测试code 第二行](${validPosterUrl})`);
     expect(imgLine).not.toContain("[官方](测试)");
-    expect(md).not.toContain("测试)\n第二行");
+    expect(imgLine).not.toContain("\\]");
+    expect(md).not.toContain("测试)`code`\u0007\n第二行");
 
     // Disallowed poster host is omitted from Markdown
     const blockedMd = formatCliMarkdownResults({
@@ -1136,16 +1137,85 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     expect(blockedMd).not.toContain("evil.example");
     expect(blockedMd).not.toContain("![");
 
-    // Valid Base64 data URI is embedded into MCP App HTML card; invalid/SVG/XSS URIs are rejected
+    // Valid Base64 data URI is embedded ONLY when bound to a validated source URL; invalid/SVG/unbound URIs are rejected
     const fakeDataUri = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
     const htmlWithPoster = renderResultsCardHtml(sampleResult, { posterDataUri: fakeDataUri });
     expect(htmlWithPoster).toContain(fakeDataUri);
     expect(htmlWithPoster).toContain('id="poster-img"');
+
+    const htmlUnbound = renderResultsCardHtml(undefined, { posterDataUri: fakeDataUri });
+    expect(htmlUnbound).toContain("const EMBEDDED_POSTER_DATA_URI = null;");
+    expect(htmlUnbound).toContain("const EMBEDDED_POSTER_SOURCE_URL = null;");
 
     const htmlRejected = renderResultsCardHtml(sampleResult, {
       posterDataUri: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+"
     });
     expect(htmlRejected).not.toContain("image/svg+xml");
     expect(htmlRejected).toContain("const EMBEDDED_POSTER_DATA_URI = null;");
+
+    // Behavioral VM test: initial render uses Base64, dynamic ui/notifications/tool-result switches cleanly without stale poster
+    const scriptBody = htmlWithPoster.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? "";
+    const { runInNewContext } = await import("node:vm");
+    let messageHandler: ((evt: { data: unknown }) => void) | null = null;
+    const fakeRoot = { innerHTML: "", querySelectorAll: () => [] };
+    runInNewContext(scriptBody, {
+      window: {
+        addEventListener: (ev: string, fn: (evt: { data: unknown }) => void) => {
+          if (ev === "message") messageHandler = fn;
+        },
+        parent: { postMessage: () => {} }
+      },
+      document: { getElementById: (id: string) => (id === "app" ? fakeRoot : null) },
+      navigator: {}
+    });
+
+    // Initial render uses preloaded Base64 data URI
+    expect(fakeRoot.innerHTML).toContain(`src="${fakeDataUri}"`);
+
+    // Dynamic update to a different allowlisted movie uses the new URL (NOT stale Base64!)
+    const nextUrl = "https://lain.bgm.tv/pic/cover/c/aa/bb/999.jpg";
+    messageHandler!({
+      data: {
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            ...sampleResult,
+            metadata: { ...sampleResult.metadata, title: "新番", posterUrl: nextUrl }
+          }
+        }
+      }
+    });
+    expect(fakeRoot.innerHTML).toContain(`src="${nextUrl}"`);
+    expect(fakeRoot.innerHTML).not.toContain(fakeDataUri);
+
+    // Dynamic update with missing poster falls back to emoji
+    messageHandler!({
+      data: {
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            ...sampleResult,
+            metadata: { ...sampleResult.metadata, title: "无海报", posterUrl: undefined }
+          }
+        }
+      }
+    });
+    expect(fakeRoot.innerHTML).toContain("<span>🎬</span>");
+    expect(fakeRoot.innerHTML).not.toContain("<img ");
+
+    // Dynamic update with disallowed host falls back to emoji
+    messageHandler!({
+      data: {
+        method: "ui/notifications/tool-result",
+        params: {
+          structuredContent: {
+            ...sampleResult,
+            metadata: { ...sampleResult.metadata, title: "恶意图", posterUrl: "https://evil.example/x.jpg" }
+          }
+        }
+      }
+    });
+    expect(fakeRoot.innerHTML).toContain("<span>🎬</span>");
+    expect(fakeRoot.innerHTML).not.toContain("evil.example");
   });
 });

@@ -27644,6 +27644,9 @@ function isAllowedPosterUrl(rawUrl) {
       allowedExactHosts: [...ALLOWED_POSTER_HOSTS],
       allowedHostSuffixes: []
     });
+    if (parsed.port !== "" || parsed.hostname.endsWith(".")) {
+      return void 0;
+    }
     const serialized = parsed.toString();
     if (hasUnsafeUrlChars(serialized)) return void 0;
     return serialized;
@@ -27676,6 +27679,8 @@ async function readBytesWithLimit(res, maxBytes) {
   if (contentLenHeader) {
     const parsedLen = Number(contentLenHeader);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel().catch(() => {
+      });
       return void 0;
     }
   }
@@ -27762,10 +27767,14 @@ var PosterFetcher = class {
         signal: AbortSignal.timeout(this.timeoutMs)
       });
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {
+        });
         this.setCached(cleanUrl, null);
         return void 0;
       }
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {
+        });
         return void 0;
       }
       const bytes = await readBytesWithLimit(res, this.maxBytes);
@@ -31221,7 +31230,7 @@ function escapeMarkdownCell(text) {
   return text.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ").trim();
 }
 function escapeMarkdownAlt(text) {
-  return Array.from(text, (ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? " " : ch).join("").replace(/[[\]()<>`]/g, "").replace(/\s+/g, " ").trim().slice(0, 100) || "\u6D77\u62A5";
+  return Array.from(text, (ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? " " : ch).join("").replace(/[[\]()<>`\\]/g, "").replace(/\s+/g, " ").trim().slice(0, 100) || "\u6D77\u62A5";
 }
 function formatInlineCode(text, maxLen) {
   let clean = Array.from(text, (ch) => ch.charCodeAt(0) < 32 ? " " : ch).join("").replace(/`/g, "'").replace(/\s+/g, " ").trim();
@@ -31381,9 +31390,12 @@ function formatBaiduFallbackMarkdown(result) {
 }
 function renderResultsCardHtml(initialPayload, options) {
   const embeddedJson = initialPayload ? JSON.stringify(initialPayload).replace(/</g, "\\u003c") : "null";
-  const validPosterDataUri = isValidPosterDataUri(options?.posterDataUri);
+  const boundSourceUrl = isAllowedPosterUrl(
+    options?.posterSourceUrl ?? initialPayload?.metadata?.posterUrl
+  );
+  const validPosterDataUri = boundSourceUrl ? isValidPosterDataUri(options?.posterDataUri) : void 0;
   const embeddedPosterDataUriJson = validPosterDataUri ? JSON.stringify(validPosterDataUri).replace(/</g, "\\u003c") : "null";
-  const embeddedPosterSourceUrlJson = validPosterDataUri && initialPayload?.metadata?.posterUrl ? JSON.stringify(initialPayload.metadata.posterUrl).replace(/</g, "\\u003c") : "null";
+  const embeddedPosterSourceUrlJson = validPosterDataUri && boundSourceUrl ? JSON.stringify(boundSourceUrl).replace(/</g, "\\u003c") : "null";
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -31715,7 +31727,7 @@ function renderResultsCardHtml(initialPayload, options) {
       const INITIAL_DATA = ${embeddedJson};
       const EMBEDDED_POSTER_DATA_URI = ${embeddedPosterDataUriJson};
       const EMBEDDED_POSTER_SOURCE_URL = ${embeddedPosterSourceUrlJson};
-      const ALLOWED_POSTER_URL_RE = /^https:\\/\\/(?:image\\.tmdb\\.org|lain\\.bgm\\.tv)\\//i;
+      const ALLOWED_POSTER_URL_RE = /^https:\\/\\/(?:image\\.tmdb\\.org|lain\\.bgm\\.tv)\\/[^\\s"'<>\`\\\\]+$/i;
       let rpcId = 1;
 
       function escapeHtml(str) {
@@ -31763,9 +31775,9 @@ function renderResultsCardHtml(initialPayload, options) {
         let resolvedPosterSrc = null;
         if (
           EMBEDDED_POSTER_DATA_URI &&
+          EMBEDDED_POSTER_SOURCE_URL &&
           meta &&
-          meta.posterUrl &&
-          (!EMBEDDED_POSTER_SOURCE_URL || meta.posterUrl === EMBEDDED_POSTER_SOURCE_URL)
+          meta.posterUrl === EMBEDDED_POSTER_SOURCE_URL
         ) {
           resolvedPosterSrc = EMBEDDED_POSTER_DATA_URI;
         } else if (meta && typeof meta.posterUrl === "string" && ALLOWED_POSTER_URL_RE.test(meta.posterUrl)) {

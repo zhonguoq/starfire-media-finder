@@ -25,13 +25,19 @@ describe("Issue #1 (ADR-12): Secure PosterFetcher & allowlist validation", () =>
       "https://lain.bgm.tv/pic/cover/c/ab/cd/123.jpg"
     );
 
-    // Reject HTTP, unallowlisted hosts, loopback, cloud metadata, userinfo, parens/whitespace
+    // Reject HTTP, unallowlisted hosts, subdomains, IPv6/loopback, cloud metadata, non-default ports, trailing dots, userinfo, parens/whitespace
     for (const bad of [
       "http://image.tmdb.org/t/p/w342/abc.jpg",
       "https://evil.example.com/poster.jpg",
       "https://image.tmdb.org.evil.com/poster.jpg",
+      "https://evil.image.tmdb.org/t/p/w342/abc.jpg",
+      "https://sub.lain.bgm.tv/pic/cover/c/ab/cd/123.jpg",
+      "https://image.tmdb.org:8443/t/p/w342/abc.jpg",
+      "https://image.tmdb.org./t/p/w342/abc.jpg",
       "https://127.0.0.1/poster.jpg",
+      "https://[::1]/poster.jpg",
       "https://169.254.169.254/latest/meta-data",
+      "https://metadata.google.internal/computeMetadata/v1/",
       "https://user:pass@image.tmdb.org/t/p/w342/abc.jpg",
       "https://image.tmdb.org/t/p/w342/abc.jpg)[evil](https://x.test",
       "https://image.tmdb.org/t/p/w342/abc.jpg\n![x](https://x.test)"
@@ -120,5 +126,59 @@ describe("Issue #1 (ADR-12): Secure PosterFetcher & allowlist validation", () =>
 
     // 6. Network error fails open (returns undefined, never throws)
     expect(await fetcher.fetch("https://lain.bgm.tv/pic/cover/c/error.jpg")).toBeUndefined();
+  });
+
+  it("enforces AbortSignal timeout, TTL expiration, and 50-entry bounded cache eviction", async () => {
+    // 1. Real AbortSignal timeout fail-open
+    let signalAborted = false;
+    const slowFetcher = new PosterFetcher({
+      timeoutMs: 25,
+      fetchImpl: async (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            signalAborted = true;
+            reject(new Error("aborted by timeout"));
+          });
+        })
+    });
+    expect(await slowFetcher.fetch("https://image.tmdb.org/t/p/w342/slow.jpg")).toBeUndefined();
+    expect(signalAborted).toBe(true);
+
+    // 2. TTL expiration forces re-fetch after expiry
+    let ttlCalls = 0;
+    const ttlFetcher = new PosterFetcher({
+      cacheTtlMs: 20,
+      fetchImpl: async () => {
+        ttlCalls += 1;
+        return new Response(FAKE_PNG, { status: 200 });
+      }
+    });
+    const r1 = await ttlFetcher.fetch("https://image.tmdb.org/t/p/w342/ttl.png");
+    expect(r1?.mimeType).toBe("image/png");
+    expect(ttlCalls).toBe(1);
+    await new Promise((r) => setTimeout(r, 35));
+    const r2 = await ttlFetcher.fetch("https://image.tmdb.org/t/p/w342/ttl.png");
+    expect(r2?.mimeType).toBe("image/png");
+    expect(ttlCalls).toBe(2);
+
+    // 3. Bounded 50-entry cache evicts oldest key when 51st unique URL is inserted
+    let evictCalls = 0;
+    const boundedFetcher = new PosterFetcher({
+      fetchImpl: async () => {
+        evictCalls += 1;
+        return new Response(FAKE_WEBP, { status: 200 });
+      }
+    });
+    for (let i = 0; i < 51; i += 1) {
+      const res = await boundedFetcher.fetch(`https://image.tmdb.org/t/p/w342/item_${i}.webp`);
+      expect(res?.mimeType).toBe("image/webp");
+    }
+    expect(evictCalls).toBe(51);
+    // Entry 1..50 are still cached (no new fetch)
+    await boundedFetcher.fetch("https://image.tmdb.org/t/p/w342/item_1.webp");
+    expect(evictCalls).toBe(51);
+    // Entry 0 was evicted -> re-fetching increments evictCalls to 52
+    await boundedFetcher.fetch("https://image.tmdb.org/t/p/w342/item_0.webp");
+    expect(evictCalls).toBe(52);
   });
 });

@@ -48,6 +48,9 @@ export function isAllowedPosterUrl(rawUrl?: string): string | undefined {
       allowedExactHosts: [...ALLOWED_POSTER_HOSTS],
       allowedHostSuffixes: []
     });
+    if (parsed.port !== "" || parsed.hostname.endsWith(".")) {
+      return undefined;
+    }
     const serialized = parsed.toString();
     if (hasUnsafeUrlChars(serialized)) return undefined;
     return serialized;
@@ -108,6 +111,7 @@ async function readBytesWithLimit(res: Response, maxBytes: number): Promise<Buff
   if (contentLenHeader) {
     const parsedLen = Number(contentLenHeader);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await res.body?.cancel().catch(() => {});
       return undefined;
     }
   }
@@ -208,10 +212,12 @@ export class PosterFetcher {
       });
 
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => {});
         this.setCached(cleanUrl, null);
         return undefined;
       }
       if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         return undefined;
       }
 
