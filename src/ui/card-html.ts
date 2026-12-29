@@ -1,10 +1,24 @@
+import { isAllowedPosterUrl, isValidPosterDataUri } from "../metadata/poster.js";
 import type { BaiduTransferResult, SearchAggregationResult } from "../types.js";
 
 export const RESULTS_CARD_RESOURCE_URI = "ui://media-finder/results-card.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
 
+export interface RenderResultsCardOptions {
+  posterDataUri?: string;
+}
+
 function escapeMarkdownCell(text: string): string {
   return text.replace(/\|/g, "\\|").replace(/`/g, "'").replace(/\r?\n/g, " ").trim();
+}
+
+function escapeMarkdownAlt(text: string): string {
+  return Array.from(text, (ch) => (ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127 ? " " : ch))
+    .join("")
+    .replace(/[[\]()<>`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 100) || "海报";
 }
 
 export function formatInlineCode(text: string, maxLen?: number): string {
@@ -26,7 +40,12 @@ export function formatCliMarkdownResults(result: SearchAggregationResult): strin
   if (meta) {
     const yearStr = meta.year ? ` (${meta.year})` : "";
     const ratingStr = meta.rating !== undefined ? ` · ★ ${meta.rating}` : "";
-    lines.push(`### 🎬 ${meta.title}${yearStr}${ratingStr}`);
+    const safeHeadingTitle = escapeMarkdownCell(meta.title);
+    lines.push(`### 🎬 ${safeHeadingTitle}${yearStr}${ratingStr}`);
+    const safePosterUrl = isAllowedPosterUrl(meta.posterUrl);
+    if (safePosterUrl) {
+      lines.push(`\n![${escapeMarkdownAlt(meta.title)}](${safePosterUrl})\n`);
+    }
     if (meta.originalTitle && meta.originalTitle !== meta.title) {
       const imdbPart = meta.imdbId ? ` · **IMDB**: \`${meta.imdbId}\`` : "";
       lines.push(`- **原名**: ${meta.originalTitle} · **来源**: \`${meta.provider}\` (\`${meta.externalId}\`)${imdbPart}`);
@@ -215,10 +234,21 @@ export function formatBaiduFallbackMarkdown(result: BaiduTransferResult): string
  * - In standalone preview/browser test mode: supports `window.__STARFIRE_INITIAL_DATA__` injection
  *   or renders a clean default state so desktop & mobile viewports can be visually verified with zero console errors.
  */
-export function renderResultsCardHtml(initialPayload?: SearchAggregationResult): string {
+export function renderResultsCardHtml(
+  initialPayload?: SearchAggregationResult,
+  options?: RenderResultsCardOptions
+): string {
   const embeddedJson = initialPayload
     ? JSON.stringify(initialPayload).replace(/</g, "\\u003c")
     : "null";
+  const validPosterDataUri = isValidPosterDataUri(options?.posterDataUri);
+  const embeddedPosterDataUriJson = validPosterDataUri
+    ? JSON.stringify(validPosterDataUri).replace(/</g, "\\u003c")
+    : "null";
+  const embeddedPosterSourceUrlJson =
+    validPosterDataUri && initialPayload?.metadata?.posterUrl
+      ? JSON.stringify(initialPayload.metadata.posterUrl).replace(/</g, "\\u003c")
+      : "null";
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -549,6 +579,9 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
   <script>
     (function () {
       const INITIAL_DATA = ${embeddedJson};
+      const EMBEDDED_POSTER_DATA_URI = ${embeddedPosterDataUriJson};
+      const EMBEDDED_POSTER_SOURCE_URL = ${embeddedPosterSourceUrlJson};
+      const ALLOWED_POSTER_URL_RE = /^https:\\/\\/(?:image\\.tmdb\\.org|lain\\.bgm\\.tv)\\//i;
       let rpcId = 1;
 
       function escapeHtml(str) {
@@ -593,8 +626,20 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
         if (meta && meta.imdbId) subParts.push("IMDB: " + meta.imdbId);
         if (meta && meta.provider) subParts.push("来源: " + meta.provider);
 
-        const posterHtml = meta && meta.posterUrl
-          ? '<img src="' + escapeHtml(meta.posterUrl) + '" alt="' + escapeHtml(title) + '" />'
+        let resolvedPosterSrc = null;
+        if (
+          EMBEDDED_POSTER_DATA_URI &&
+          meta &&
+          meta.posterUrl &&
+          (!EMBEDDED_POSTER_SOURCE_URL || meta.posterUrl === EMBEDDED_POSTER_SOURCE_URL)
+        ) {
+          resolvedPosterSrc = EMBEDDED_POSTER_DATA_URI;
+        } else if (meta && typeof meta.posterUrl === "string" && ALLOWED_POSTER_URL_RE.test(meta.posterUrl)) {
+          resolvedPosterSrc = meta.posterUrl;
+        }
+
+        const posterHtml = resolvedPosterSrc
+          ? '<img id="poster-img" src="' + escapeHtml(resolvedPosterSrc) + '" alt="' + escapeHtml(title) + '" />'
           : '<span>🎬</span>';
 
         const metaWarnBanner = Array.isArray(data.metadataWarnings) && data.metadataWarnings.length
@@ -746,6 +791,15 @@ export function renderResultsCardHtml(initialPayload?: SearchAggregationResult):
           '<div id="status-toast" class="status-toast"></div>' +
           seasonsHtml +
           listHtml;
+
+        const posterImg = document.getElementById("poster-img");
+        if (posterImg && posterImg.parentElement) {
+          posterImg.addEventListener("error", function () {
+            if (posterImg.parentElement) {
+              posterImg.parentElement.innerHTML = "<span>🎬</span>";
+            }
+          });
+        }
 
         root.querySelectorAll("button[data-action]").forEach(function (btn) {
           btn.addEventListener("click", function () {

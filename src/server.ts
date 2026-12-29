@@ -11,6 +11,7 @@ import {
 import { loadConfig, readRuntimeFileConfig, updateRuntimeFileConfig, type AppConfig } from "./config.js";
 import { BangumiClient } from "./metadata/bangumi.js";
 import { PluggableNicheProvider } from "./metadata/niche.js";
+import { PosterFetcher, type FetchedPoster } from "./metadata/poster.js";
 import { MetadataService } from "./metadata/service.js";
 import { TmdbClient, type FetchLike } from "./metadata/tmdb.js";
 import { SearchAggregator } from "./search/aggregator.js";
@@ -96,6 +97,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
   });
 
   const metadataService = new MetadataService(tmdb, bangumi, niche);
+  const posterFetcher = new PosterFetcher({ fetchImpl });
 
   const managedPanSouRunner =
     deps.managedPanSouRunner ?? new ManagedPanSouRunner({ config, fetchImpl });
@@ -206,6 +208,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
   });
 
   let lastSearchResult: SearchAggregationResult | undefined;
+  let lastSearchPoster: FetchedPoster | undefined;
 
   function resolveCachedCandidate(
     candidateIndex?: number,
@@ -446,7 +449,11 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         {
           uri: RESULTS_CARD_RESOURCE_URI,
           mimeType: MCP_APP_MIME_TYPE,
-          text: redactString(renderResultsCardHtml(lastSearchResult))
+          text: redactString(
+            renderResultsCardHtml(lastSearchResult, {
+              posterDataUri: lastSearchPoster?.dataUri
+            })
+          )
         }
       ]
     })
@@ -473,14 +480,26 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           includeNiche: args.allowNiche
         });
         const safePayload = redactUnknown(resolved);
-        return {
-          content: [
-            {
-              type: "text",
-              text: redactString(JSON.stringify(safePayload, null, 2))
-            }
-          ]
-        };
+        const fetchedPoster = safePayload.primary?.posterUrl
+          ? await posterFetcher.fetch(safePayload.primary.posterUrl)
+          : undefined;
+        const content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        > = [
+          {
+            type: "text",
+            text: redactString(JSON.stringify(safePayload, null, 2))
+          }
+        ];
+        if (fetchedPoster) {
+          content.push({
+            type: "image",
+            data: fetchedPoster.dataBase64,
+            mimeType: fetchedPoster.mimeType
+          });
+        }
+        return { content };
       } catch (err) {
         return {
           isError: true,
@@ -604,16 +623,33 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           defaultRootLabel: activeCfg.pan115DefaultFolderLabel
         });
         const safeResult = redactUnknown(result);
+        const fetchedPoster =
+          !safeResult.usedDemoMode && safeResult.metadata?.posterUrl
+            ? await posterFetcher.fetch(safeResult.metadata.posterUrl)
+            : undefined;
         lastSearchResult = safeResult;
+        lastSearchPoster = fetchedPoster;
         const markdown = redactString(formatCliMarkdownResults(safeResult));
 
+        const content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        > = [
+          {
+            type: "text",
+            text: markdown
+          }
+        ];
+        if (fetchedPoster) {
+          content.push({
+            type: "image",
+            data: fetchedPoster.dataBase64,
+            mimeType: fetchedPoster.mimeType
+          });
+        }
+
         return {
-          content: [
-            {
-              type: "text",
-              text: markdown
-            }
-          ],
+          content,
           structuredContent: safeResult as unknown as Record<string, unknown>,
           _meta: {
             ui: {

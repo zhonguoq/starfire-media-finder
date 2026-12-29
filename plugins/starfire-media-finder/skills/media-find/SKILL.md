@@ -32,9 +32,9 @@ Do **not** invoke any `media-finder` MCP tool if the user is asking about code, 
    - If the title is ambiguous or the user only wants metadata/aliases first, call `resolve_media_metadata`.
    - Never fabricate links, extract codes, or magnet hashes; present only tool-returned candidates.
 
-2. **Present Dual-Mode Results & Interactive Buttons (`ask_question`)**:
-   - In **Antigravity App**, the MCP App card (`ui://media-finder/results-card.html`) renders automatically alongside Season Pack cards and one-click transfer buttons.
-   - In **Antigravity CLI (`agy`) / Mobile**, print the concise Markdown table (including the **📺 按季整理与一键打包方案** table when `seasonGroups` is non-empty) AND **immediately invoke `ask_question`** (`is_multi_select: true`) so the user can tap clickable buttons with zero manual typing:
+2. **Present Dual-Mode Results, Official Poster Image & Interactive Buttons (`ask_question`)**:
+   - In **Antigravity App (Desktop & Mobile)**, the MCP App card (`ui://media-finder/results-card.html`) renders automatically with a preloaded Base64 poster, Season Pack cards, and one-click transfer buttons.
+   - In **Antigravity Mobile App / CLI (`agy`)**, **always preserve and render the official poster Markdown image `![<片名>](<posterUrl>)` at the top of your reply** whenever `search_media_resources` or `resolve_media_metadata` returns a `posterUrl` (do NOT strip the poster image from your summary!), followed by the concise Markdown table (including the **📺 按季整理与一键打包方案** table when `seasonGroups` is non-empty), AND **immediately invoke `ask_question`** (`is_multi_select: true`) so the user can tap clickable buttons with zero manual typing:
      - **TV / Anime (`seasonGroups` non-empty)**: List each organized season pack first (e.g., `"一键转存 第 1 季 · E01-E24（拼装 2 条链接 → /剧名/Season 01）[packId: season-01]"`), then optional standalone highlights, plus `"仅查看结果，暂不转存"`.
      - **Movies (`seasonGroups` empty)**: List top 3–5 high-confidence candidates as selectable buttons (showing `#index`, source, resolution/subtitle, size, risk level) plus `"仅查看结果，暂不转存"`.
    - Always surface any `riskReasons` (e.g., magnet links require manual filename/size verification; suspicious extensions are flagged high-risk).

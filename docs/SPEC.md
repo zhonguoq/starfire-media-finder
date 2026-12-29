@@ -90,6 +90,16 @@ Provide a toggleable, zero-global-pollution **Antigravity Plugin Bundle** (`medi
      - **5 Direct HTTPS Providers (`src/search/magnet-providers.ts`)**: `KnabenProvider` (`api.knaben.org`), `ApiBayProvider` (`apibay.org`, IMDB-first with keyword fallback), `EztvProvider` (`eztvx.to`, IMDB TV with bounded smart pagination up to 3 pages), `NyaaRssProvider` (`nyaa.si`), and `MikanRssProvider` (`mikanani.me`). All declare `queryMode: "single-context"` and `producedSourceTypes: ["magnet"]`, enforce exact-host `assertSafeOutboundUrl`, 2 MB response byte cap, proxy-aware fetch, strict 40-hex/32-base32 BTIH & `magnet:?` validation, and pure regex RSS parsing (zero XML lib / zero XXE). Controlled by `enableDirectMagnetProviders` (`STARFIRE_ENABLE_DIRECT_MAGNET_PROVIDERS`, default `true`, skipped in `"demo"` mode).
 - **Rationale**: Eliminates single-source recall blind spots on Western TV/kids shows (e.g., `"盖比的娃娃屋第一到第八季"` / `Gabby's Dollhouse`), movies, and anime while keeping zero-Docker out-of-the-box ergonomics and strict SSRF/size/credential guarantees.
 
+### ADR-12: Official Poster Image Embedding (Markdown, Native MCP `image` Block & Base64 Card Preload)
+- **Decision**:
+  1. **Strict Secure Poster Fetcher (`src/metadata/poster.ts`)**: Fetch TMDB (`image.tmdb.org`) and Bangumi (`lain.bgm.tv`) official posters through proxy-aware `fetchImpl` enforcing exact-host `assertSafeOutboundUrl`, HTTPS-only with zero userinfo, `redirect: "error"` + explicit 3xx rejection, a strict `1.5 MB` header + streaming byte cap, `4s` timeout, bounded TTL cache (30 min, max 50 entries), and binary magic-byte validation (`image/jpeg`, `image/png`, `image/webp` — rejecting HTML/SVG/non-image payloads regardless of `Content-Type`). Always fail-open (`undefined`) so poster issues never slow down or break media search.
+  2. **Three-Surface Visual Delivery (Zero Base64 Bloat in JSON)**:
+     - **Markdown Reply (`src/ui/card-html.ts`)**: `formatCliMarkdownResults` emits a sanitized `![<alt>](<safePosterUrl>)` directly below the title heading when `posterUrl` passes `isAllowedPosterUrl` (escaping `[]()`, backticks, newlines, and control chars in alt text).
+     - **Native MCP `image` Content Block (`src/server.ts`)**: `search_media_resources` (non-demo mode) and `resolve_media_metadata` append `{ type: "image", data, mimeType }` to `content` when poster fetch succeeds, without putting base64 strings into `structuredContent` JSON.
+     - **Instant Base64 MCP App Card (`src/ui/card-html.ts` & `src/server.ts`)**: `renderResultsCardHtml` accepts an optional validated `posterDataUri` (`^data:image/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$`) so desktop and mobile MCP App cards display posters in `0ms` without waiting on remote CDN loads or VPN.
+  3. **Main-Agent Display Guidance**: `SKILL.md` and `rules/AGENTS.md` instruct the agent to preserve and render the official poster image at the top of search and metadata replies.
+- **Rationale**: Gives mobile and desktop Antigravity App users immediate visual confirmation of matched films, TV series, and anime without broken remote images, SSRF exposure, or JSON context bloat.
+
 ## 3. MCP Tools & Resources Exposed
 
 | Name | Type | Safety Level | Purpose |

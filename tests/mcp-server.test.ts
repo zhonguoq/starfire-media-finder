@@ -1968,4 +1968,183 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("Issue #1 (ADR-12): search_media_resources & resolve_media_metadata return native MCP image blocks and preload Base64 poster in MCP App card without bloating structuredContent", async () => {
+    const fakeJpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9
+    ]);
+    const posterUrl = "https://image.tmdb.org/t/p/w342/gabby_test.jpg";
+    const store = new MemorySecretStore({ TMDB_API_KEY: "test-tmdb-key" });
+    let failPoster = false;
+
+    const { server, pan115AuthManager } = createMediaFinderServer({
+      secretStore: store,
+      config: {
+        ...loadConfig({ STARFIRE_PANSOU_MODE: "remote" }),
+        pansouBaseUrl: "http://127.0.0.1:8888",
+        enableDirectMagnetProviders: false,
+        customSearchProviders: [],
+        bangumiUserAgent: "starfire-dev/starfire-media-finder/1.3.0 (https://example.com)",
+        enableNicheProvider: false,
+        pan115DefaultCid: "0",
+        pan115RootConfigured: true,
+        pan115DefaultRemoteAccess: "local",
+        baiduDefaultTargetPath: "/StarfireDownloads",
+        metadataCacheTtlMs: 60000,
+        httpTimeoutMs: 5000,
+        pansouTimeoutMs: 5000,
+        keychainServiceName: "test-svc"
+      },
+      providers: [
+        {
+          name: "mock-provider",
+          async search() {
+            return [
+              {
+                provider: "mock-provider",
+                title: "盖比的娃娃屋 S01 COMPLETE 1080p",
+                url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                sourceType: "magnet"
+              }
+            ];
+          }
+        }
+      ],
+      fetchImpl: async (url: string) => {
+        if (url.includes("api.themoviedb.org/3/search/")) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 111474,
+                  name: "盖比的娃娃屋",
+                  original_name: "Gabby's Dollhouse",
+                  first_air_date: "2021-01-05",
+                  poster_path: "/gabby_test.jpg",
+                  overview: "可爱的猫咪冒险"
+                }
+              ]
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/external_ids")) {
+          return new Response(JSON.stringify({ imdb_id: "tt9165438" }), { status: 200 });
+        }
+        if (url === posterUrl) {
+          if (failPoster) throw new Error("CDN unreachable");
+          return new Response(fakeJpeg, { status: 200, headers: { "content-type": "image/jpeg" } });
+        }
+        return new Response("{}", { status: 404 });
+      }
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "starfire-poster-client", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1. search_media_resources returns Markdown poster + native MCP image block
+      const searchRes = await client.callTool({
+        name: "search_media_resources",
+        arguments: { query: "盖比的娃娃屋 第一季" }
+      });
+      const content = searchRes.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      expect(content.length).toBe(2);
+      expect(content[0]?.type).toBe("text");
+      expect(content[0]?.text).toContain(`![盖比的娃娃屋](${posterUrl})`);
+      expect(content[1]).toEqual({
+        type: "image",
+        data: fakeJpeg.toString("base64"),
+        mimeType: "image/jpeg"
+      });
+      // structuredContent must NOT carry raw base64 bloat
+      expect(JSON.stringify(searchRes.structuredContent)).not.toContain("data:image/jpeg;base64");
+
+      // 2. MCP App HTML card preloads Base64 poster data URI
+      const cardRes = await client.readResource({ uri: RESULTS_CARD_RESOURCE_URI });
+      const cardHtml = (cardRes.contents[0] as { text?: string })?.text ?? "";
+      expect(cardHtml).toContain(`data:image/jpeg;base64,${fakeJpeg.toString("base64")}`);
+
+      // 3. resolve_media_metadata also returns native MCP image block
+      const metaRes = await client.callTool({
+        name: "resolve_media_metadata",
+        arguments: { query: "盖比的娃娃屋" }
+      });
+      const metaContent = metaRes.content as Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
+      expect(metaContent.length).toBe(2);
+      expect(metaContent[1]?.type).toBe("image");
+      expect(metaContent[1]?.mimeType).toBe("image/jpeg");
+
+      // 4. Poster CDN failure fails open (search still succeeds with text content only)
+      failPoster = true;
+      const failServer = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "remote" }),
+          pansouBaseUrl: "http://127.0.0.1:8888",
+          enableDirectMagnetProviders: false,
+          customSearchProviders: [],
+          bangumiUserAgent: "starfire-dev/starfire-media-finder/1.3.0 (https://example.com)",
+          enableNicheProvider: false,
+          pan115DefaultCid: "0",
+          pan115RootConfigured: true,
+          pan115DefaultRemoteAccess: "local",
+          baiduDefaultTargetPath: "/StarfireDownloads",
+          metadataCacheTtlMs: 60000,
+          httpTimeoutMs: 5000,
+          pansouTimeoutMs: 5000,
+          keychainServiceName: "test-svc"
+        },
+        providers: [
+          {
+            name: "mock-provider",
+            async search() {
+              return [
+                {
+                  provider: "mock-provider",
+                  title: "盖比的娃娃屋 S01 1080p",
+                  url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+                  sourceType: "magnet"
+                }
+              ];
+            }
+          }
+        ],
+        fetchImpl: async (url: string) => {
+          if (url.includes("api.themoviedb.org/3/search/")) {
+            return new Response(
+              JSON.stringify({
+                results: [{ id: 111474, name: "盖比的娃娃屋", original_name: "Gabby's Dollhouse", poster_path: "/gabby_test.jpg" }]
+              }),
+              { status: 200 }
+            );
+          }
+          if (url === posterUrl) throw new Error("CDN unreachable");
+          return new Response("{}", { status: 404 });
+        }
+      });
+      const [cT2, sT2] = InMemoryTransport.createLinkedPair();
+      const c2 = new Client({ name: "starfire-poster-failopen", version: "1.0.0" });
+      await Promise.all([failServer.server.connect(sT2), c2.connect(cT2)]);
+      try {
+        const foRes = await c2.callTool({
+          name: "search_media_resources",
+          arguments: { query: "盖比的娃娃屋" }
+        });
+        expect(foRes.isError).toBeFalsy();
+        const foContent = foRes.content as Array<{ type: string }>;
+        expect(foContent).toHaveLength(1);
+        expect(foContent[0]?.type).toBe("text");
+      } finally {
+        await failServer.pan115AuthManager.closeActiveSession();
+        await c2.close();
+        await failServer.server.close();
+      }
+    } finally {
+      await pan115AuthManager.closeActiveSession();
+      await client.close();
+      await server.close();
+    }
+  });
 });

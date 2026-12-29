@@ -1097,4 +1097,55 @@ describe("REQ-02: PanSou parser, deduplication, filtering & risk analysis", () =
     });
     expect(safeMd).not.toContain("\n[evil]");
   });
+
+  it("Issue #1 (ADR-12): renders sanitized Markdown poster images, blocks unallowlisted poster URLs, and embeds validated Base64 data URIs in MCP App HTML card", () => {
+    const validPosterUrl = "https://image.tmdb.org/t/p/w342/gabby.jpg";
+    const sampleResult = {
+      intent: { rawQuery: "盖比的娃娃屋", cleanedTitle: "盖比的娃娃屋", mediaType: "tv" as const },
+      metadata: {
+        provider: "tmdb" as const,
+        externalId: "tmdb:tv:111474",
+        mediaType: "tv" as const,
+        title: "盖比的娃娃屋 [官方](测试)\n第二行",
+        originalTitle: "Gabby's Dollhouse",
+        aliases: [],
+        year: 2021,
+        overview: "",
+        posterUrl: validPosterUrl
+      },
+      metadataWarnings: [],
+      candidates: [],
+      seasonGroups: [],
+      totalRawCount: 0,
+      filteredOutCount: 0,
+      providerErrors: [],
+      usedDemoMode: false
+    };
+
+    const md = formatCliMarkdownResults(sampleResult);
+    const imgLine = md.split("\n").find((l) => l.startsWith("![")) ?? "";
+    expect(imgLine).toBe(`![盖比的娃娃屋 官方测试 第二行](${validPosterUrl})`);
+    expect(imgLine).not.toContain("[官方](测试)");
+    expect(md).not.toContain("测试)\n第二行");
+
+    // Disallowed poster host is omitted from Markdown
+    const blockedMd = formatCliMarkdownResults({
+      ...sampleResult,
+      metadata: { ...sampleResult.metadata, posterUrl: "https://evil.example/tracker.jpg" }
+    });
+    expect(blockedMd).not.toContain("evil.example");
+    expect(blockedMd).not.toContain("![");
+
+    // Valid Base64 data URI is embedded into MCP App HTML card; invalid/SVG/XSS URIs are rejected
+    const fakeDataUri = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgK";
+    const htmlWithPoster = renderResultsCardHtml(sampleResult, { posterDataUri: fakeDataUri });
+    expect(htmlWithPoster).toContain(fakeDataUri);
+    expect(htmlWithPoster).toContain('id="poster-img"');
+
+    const htmlRejected = renderResultsCardHtml(sampleResult, {
+      posterDataUri: "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+"
+    });
+    expect(htmlRejected).not.toContain("image/svg+xml");
+    expect(htmlRejected).toContain("const EMBEDDED_POSTER_DATA_URI = null;");
+  });
 });
