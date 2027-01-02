@@ -32499,6 +32499,68 @@ ${JSON.stringify(fallbackPayload, null, 2)}
     async (args) => {
       try {
         const isTrailingLeafSegment = (seg) => SEASON_SEGMENT_RE.test(seg) || SPECIALS_SEGMENT_RE.test(seg);
+        const BUNDLE_LEAF_SEGMENT_RE = /^(?:全集|合集|complete(?:\s*series|\s*collection)?|extras?|collection|box\s*set)$/i;
+        const isGenericLeafSegment = (seg) => isTrailingLeafSegment(seg) || BUNDLE_LEAF_SEGMENT_RE.test(seg);
+        const extractSeriesSegment = (rawPath) => {
+          const segs = rawPath.split("/").map((s) => s.trim()).filter(Boolean);
+          if (segs.length === 0) return "";
+          const last = segs[segs.length - 1];
+          if (segs.length >= 2 && isGenericLeafSegment(last)) {
+            return segs[segs.length - 2];
+          }
+          if (segs.length === 1 && isGenericLeafSegment(last)) {
+            return "";
+          }
+          return last;
+        };
+        const splitTrailingYear = (seg) => {
+          const m = seg.trim().match(/^(.*?)\s*[（(]((?:19|20)\d{2})[）)]\s*$/u);
+          if (m && m[1]?.trim()) {
+            return { base: m[1].trim(), year: m[2] };
+          }
+          return { base: seg.trim() };
+        };
+        const yearsCompatible = (a, b) => !a || !b || a === b;
+        const resolveSeriesMemoryIdentity = (relPath, searchMeta, cleanedTitle) => {
+          const rawAliases = Array.from(
+            new Set(
+              [
+                ...searchMeta?.originalTitle ? [searchMeta.originalTitle] : [],
+                ...searchMeta?.aliases ?? [],
+                ...cleanedTitle ? [cleanedTitle] : []
+              ].filter(Boolean)
+            )
+          );
+          const metaYear = searchMeta?.year !== void 0 && Number.isFinite(searchMeta.year) ? String(searchMeta.year) : void 0;
+          const lastSearchTokens = /* @__PURE__ */ new Set();
+          const lastSearchBaseTokens = /* @__PURE__ */ new Set();
+          for (const candidate of [searchMeta?.title, ...rawAliases]) {
+            if (!candidate) continue;
+            const tok = normalizeLookupToken(candidate);
+            if (tok) lastSearchTokens.add(tok);
+            const { base } = splitTrailingYear(candidate);
+            const baseTok = normalizeLookupToken(base);
+            if (baseTok) lastSearchBaseTokens.add(baseTok);
+          }
+          const seriesSegment = extractSeriesSegment(relPath);
+          const segToken = normalizeLookupToken(seriesSegment);
+          const segParsed = splitTrailingYear(seriesSegment);
+          const segBaseToken = normalizeLookupToken(segParsed.base);
+          const matchesLastSearch = Boolean(segToken) && lastSearchTokens.size > 0 && (lastSearchTokens.has(segToken) || Boolean(segBaseToken) && lastSearchBaseTokens.has(segBaseToken) && yearsCompatible(segParsed.year, metaYear));
+          return {
+            seriesSegment,
+            segToken,
+            segBaseToken,
+            segYear: segParsed.year,
+            matchesLastSearch,
+            lastSearchTokens,
+            lastSearchBaseTokens,
+            metaYear,
+            externalId: matchesLastSearch ? searchMeta?.externalId : void 0,
+            seriesTitle: matchesLastSearch ? searchMeta?.title ?? cleanedTitle ?? seriesSegment : seriesSegment,
+            aliases: matchesLastSearch ? rawAliases : []
+          };
+        };
         const formatJobSeasonLabel = (seasonNumber, folderKind) => folderKind === "specials" ? "Specials (OVA/SP)" : seasonNumber === 0 ? "\u591A\u5B63\u5408\u96C6" : `\u7B2C ${seasonNumber} \u5B63`;
         const sanitizePlanFolderPath = (rawPath) => {
           const rawSegs = rawPath.split("/").map((s) => s.trim()).filter(Boolean);
@@ -32784,18 +32846,16 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             if (plan.existingTargetCid) {
               const cidOwner = seriesFolderStore.findByTargetCid(plan.existingTargetCid);
               const relPlanPath = rootLabelClean && rootLabelClean !== "/" && cleanFolderPath.startsWith(`${rootLabelClean}/`) ? cleanFolderPath.slice(rootLabelClean.length) : cleanFolderPath;
-              const relSegsPlan = relPlanPath.split("/").map((s) => s.trim()).filter(Boolean);
-              const planSeriesSegment = relSegsPlan.length >= 2 && isTrailingLeafSegment(relSegsPlan[relSegsPlan.length - 1]) ? relSegsPlan[relSegsPlan.length - 2] : relSegsPlan[relSegsPlan.length - 1] ?? "";
-              const planSeriesTitle = metaForPlan?.title ?? lastSearchResult?.intent.cleanedTitle ?? planSeriesSegment;
-              const planSeriesAliases = [
-                ...metaForPlan?.originalTitle ? [metaForPlan.originalTitle] : [],
-                ...metaForPlan?.aliases ?? [],
-                ...lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : []
-              ];
+              const planIdentity = resolveSeriesMemoryIdentity(
+                relPlanPath,
+                metaForPlan,
+                lastSearchResult?.intent.cleanedTitle
+              );
+              const planSeriesTitle = planIdentity.seriesTitle || planIdentity.seriesSegment;
               if (cidOwner && !cidMatchesJob(cidOwner, plan.seasonNumber, planKind, {
-                externalId: metaForPlan?.externalId,
+                externalId: planIdentity.externalId,
                 seriesTitle: planSeriesTitle,
-                aliases: planSeriesAliases
+                aliases: planIdentity.aliases
               })) {
                 const ownerLabel = formatJobSeasonLabel(
                   cidOwner.seasonNumber,
@@ -33000,48 +33060,75 @@ ${JSON.stringify(fallbackPayload, null, 2)}
           ...job,
           relativeFolderPath: stripRootPrefix(job.folderPath)
         }));
-        const firstRelSegments = normalizedJobs[0].relativeFolderPath.split("/").map((s) => s.trim()).filter(Boolean);
-        const firstSeriesSegment = firstRelSegments.length >= 2 && isTrailingLeafSegment(firstRelSegments[firstRelSegments.length - 1]) ? firstRelSegments[firstRelSegments.length - 2] : firstRelSegments[firstRelSegments.length - 1] ?? "";
-        const seriesTitleForMemory = meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? firstSeriesSegment;
-        const seriesAliases = Array.from(
-          new Set(
-            [
-              ...meta?.originalTitle ? [meta.originalTitle] : [],
-              ...meta?.aliases ?? [],
-              ...lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : []
-            ].filter(Boolean)
-          )
-        );
         const jobLookups = normalizedJobs.map((job) => {
-          const matchedRemembered = seriesTitleForMemory ? seriesFolderStore.find({
-            externalId: meta?.externalId,
-            seriesTitle: seriesTitleForMemory,
-            aliases: seriesAliases,
+          const identity = resolveSeriesMemoryIdentity(
+            job.relativeFolderPath,
+            meta,
+            lastSearchResult?.intent.cleanedTitle
+          );
+          const {
+            segToken: jobSegToken,
+            segBaseToken: jobSegBaseToken,
+            segYear: jobSegYear,
+            matchesLastSearch: jobMatchesLastSearch,
+            lastSearchTokens,
+            lastSearchBaseTokens,
+            metaYear,
+            externalId: memoryExternalId,
+            seriesTitle: memorySeriesTitle,
+            aliases: memoryAliases
+          } = identity;
+          const candidateRemembered = memorySeriesTitle ? seriesFolderStore.find({
+            externalId: memoryExternalId,
+            seriesTitle: memorySeriesTitle,
+            aliases: memoryAliases,
             seasonNumber: job.seasonNumber,
             folderKind: job.folderKind
           }) : void 0;
+          let matchedRemembered;
           let effectiveCidOverride = job.targetCidOverride;
-          if (!effectiveCidOverride && matchedRemembered) {
-            const rememberedSeason = extractSeasonNumberFromFolderPath(
-              matchedRemembered.relativeFolderPath || matchedRemembered.folderPath
-            );
+          if (candidateRemembered) {
+            const rememberedPath = candidateRemembered.relativeFolderPath || candidateRemembered.folderPath;
+            const rememberedSeason = extractSeasonNumberFromFolderPath(rememberedPath);
             const seasonMatches = job.seasonNumber === 0 || rememberedSeason === void 0 || rememberedSeason === job.seasonNumber;
-            if (seasonMatches) {
-              effectiveCidOverride = matchedRemembered.targetCid;
+            const rememberedSeriesSeg = extractSeriesSegment(rememberedPath);
+            const remToken = normalizeLookupToken(rememberedSeriesSeg);
+            const remParsed = splitTrailingYear(rememberedSeriesSeg);
+            const remBaseToken = normalizeLookupToken(remParsed.base);
+            const seriesDirMatches = Boolean(jobSegToken && remToken) && (remToken === jobSegToken || Boolean(jobSegBaseToken) && Boolean(remBaseToken) && remBaseToken === jobSegBaseToken && yearsCompatible(jobSegYear, remParsed.year) || jobMatchesLastSearch && (lastSearchTokens.has(remToken) || Boolean(remBaseToken) && lastSearchBaseTokens.has(remBaseToken) && yearsCompatible(remParsed.year, metaYear)));
+            if (seasonMatches && seriesDirMatches) {
+              matchedRemembered = candidateRemembered;
+              if (!effectiveCidOverride) {
+                effectiveCidOverride = candidateRemembered.targetCid;
+              }
             }
           }
-          return { job, matchedRemembered, effectiveCidOverride };
+          return {
+            job,
+            memoryExternalId,
+            memorySeriesTitle,
+            memoryAliases,
+            matchedRemembered,
+            effectiveCidOverride
+          };
         });
         const allJobsHaveCid = jobLookups.every((j) => Boolean(args.baseCid?.trim() || j.effectiveCidOverride));
         const setupPrompt = await maybeRequire115DefaultFolderSetup(allJobsHaveCid, args.remoteAccess);
         if (setupPrompt) return setupPrompt;
         const executedResults = [];
         for (let jobIdx = 0; jobIdx < jobLookups.length; jobIdx += 1) {
-          const { job, matchedRemembered, effectiveCidOverride } = jobLookups[jobIdx];
+          const {
+            job,
+            memoryExternalId,
+            memorySeriesTitle,
+            memoryAliases,
+            matchedRemembered,
+            effectiveCidOverride
+          } = jobLookups[jobIdx];
           const relSegs = job.relativeFolderPath.split("/").map((s) => s.trim()).filter(Boolean);
-          const seriesSegIdx = relSegs.length >= 2 && isTrailingLeafSegment(relSegs[relSegs.length - 1]) ? relSegs.length - 2 : relSegs.length - 1;
+          const seriesSegIdx = relSegs.length >= 2 && isGenericLeafSegment(relSegs[relSegs.length - 1]) ? relSegs.length - 2 : relSegs.length - 1;
           const alignedSegmentAliases = relSegs.map(
-            (_s, idx) => idx === seriesSegIdx ? seriesAliases : []
+            (_s, idx) => idx === seriesSegIdx ? memoryAliases : []
           );
           const result = await pan115Adapter.saveSeasonPack({
             folderPath: job.relativeFolderPath,
@@ -33058,11 +33145,20 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             })),
             confirmedManualReview: args.confirmedManualReview
           });
-          const safeResult = redactUnknown(result);
+          const rawSafeResult = redactUnknown(result);
+          const matchedSameCid = Boolean(matchedRemembered) && matchedRemembered.targetCid === rawSafeResult.targetCid;
+          const resolvedReusedRelPath = rawSafeResult.reusedExistingCid && matchedSameCid && matchedRemembered?.relativeFolderPath ? matchedRemembered.relativeFolderPath : void 0;
+          const resolvedReusedDisplayPath = rawSafeResult.reusedExistingCid && matchedSameCid && matchedRemembered?.folderPath ? matchedRemembered.folderPath : void 0;
+          const effectiveRelPath = resolvedReusedRelPath ?? rawSafeResult.folderPath;
+          const effectiveDisplayPath = resolvedReusedDisplayPath ?? buildDisplayFolderPath(effectiveRelPath, activeCfg.pan115DefaultFolderLabel);
+          const safeResult = rawSafeResult.reusedExistingCid && (resolvedReusedDisplayPath || resolvedReusedRelPath) ? {
+            ...rawSafeResult,
+            folderPath: effectiveDisplayPath
+          } : rawSafeResult;
           if (safeResult.staleCidForgotten) {
             seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
           }
-          if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+          if (safeResult.succeededCount > 0 && memorySeriesTitle) {
             const savedEpisodes = /* @__PURE__ */ new Set();
             for (const item of safeResult.itemResults) {
               if (!item.ok) continue;
@@ -33077,12 +33173,12 @@ ${JSON.stringify(fallbackPayload, null, 2)}
                 }
               }
             }
-            const persistedRelPath = safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath ? matchedRemembered.relativeFolderPath : safeResult.folderPath;
-            const persistedDisplayPath = safeResult.reusedExistingCid && matchedRemembered?.folderPath ? matchedRemembered.folderPath : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+            const persistedRelPath = resolvedReusedRelPath ?? rawSafeResult.folderPath;
+            const persistedDisplayPath = resolvedReusedDisplayPath ?? buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
             seriesFolderStore.remember({
-              externalId: meta?.externalId,
-              seriesTitle: seriesTitleForMemory,
-              aliases: seriesAliases,
+              externalId: memoryExternalId,
+              seriesTitle: memorySeriesTitle,
+              aliases: memoryAliases,
               seasonNumber: job.seasonNumber,
               folderKind: job.folderKind,
               baseCid: effectiveBaseCid,
@@ -33128,6 +33224,8 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             seasonNumber: job.seasonNumber,
             folderKind: job.folderKind,
             seasonLabel: formatJobSeasonLabel(job.seasonNumber, job.folderKind),
+            relativeFolderPath: effectiveRelPath,
+            displayFolderPath: effectiveDisplayPath,
             result: safeResult
           });
         }
@@ -33161,8 +33259,8 @@ ${JSON.stringify(fallbackPayload, null, 2)}
             seasonLabel: r.seasonLabel,
             ok: r.result.ok,
             targetCid: r.result.targetCid,
-            folderPath: buildDisplayFolderPath(r.result.folderPath, activeCfg.pan115DefaultFolderLabel),
-            relativeFolderPath: r.result.folderPath,
+            folderPath: r.displayFolderPath,
+            relativeFolderPath: r.relativeFolderPath,
             reusedExistingCid: r.result.reusedExistingCid,
             succeededCount: r.result.succeededCount,
             failedCount: r.result.failedCount,
