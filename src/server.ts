@@ -1035,6 +1035,94 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
 
         const isTrailingLeafSegment = (seg: string): boolean =>
           SEASON_SEGMENT_RE.test(seg) || SPECIALS_SEGMENT_RE.test(seg);
+        const BUNDLE_LEAF_SEGMENT_RE =
+          /^(?:全集|合集|complete(?:\s*series|\s*collection)?|extras?|collection|box\s*set)$/i;
+        const isGenericLeafSegment = (seg: string): boolean =>
+          isTrailingLeafSegment(seg) || BUNDLE_LEAF_SEGMENT_RE.test(seg);
+
+        const extractSeriesSegment = (rawPath: string): string => {
+          const segs = rawPath
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (segs.length === 0) return "";
+          const last = segs[segs.length - 1]!;
+          if (segs.length >= 2 && isGenericLeafSegment(last)) {
+            return segs[segs.length - 2]!;
+          }
+          if (segs.length === 1 && isGenericLeafSegment(last)) {
+            return "";
+          }
+          return last;
+        };
+
+        const splitTrailingYear = (seg: string): { base: string; year?: string } => {
+          const m = seg.trim().match(/^(.*?)\s*[（(]((?:19|20)\d{2})[）)]\s*$/u);
+          if (m && m[1]?.trim()) {
+            return { base: m[1].trim(), year: m[2] };
+          }
+          return { base: seg.trim() };
+        };
+
+        const yearsCompatible = (a?: string, b?: string): boolean => !a || !b || a === b;
+
+        const resolveSeriesMemoryIdentity = (
+          relPath: string,
+          searchMeta: typeof lastSearchResult extends undefined ? undefined : NonNullable<typeof lastSearchResult>["metadata"] | undefined,
+          cleanedTitle?: string
+        ) => {
+          const rawAliases = Array.from(
+            new Set(
+              [
+                ...(searchMeta?.originalTitle ? [searchMeta.originalTitle] : []),
+                ...(searchMeta?.aliases ?? []),
+                ...(cleanedTitle ? [cleanedTitle] : [])
+              ].filter(Boolean)
+            )
+          );
+          const metaYear =
+            searchMeta?.year !== undefined && Number.isFinite(searchMeta.year)
+              ? String(searchMeta.year)
+              : undefined;
+          const lastSearchTokens = new Set<string>();
+          const lastSearchBaseTokens = new Set<string>();
+          for (const candidate of [searchMeta?.title, ...rawAliases]) {
+            if (!candidate) continue;
+            const tok = normalizeLookupToken(candidate);
+            if (tok) lastSearchTokens.add(tok);
+            const { base } = splitTrailingYear(candidate);
+            const baseTok = normalizeLookupToken(base);
+            if (baseTok) lastSearchBaseTokens.add(baseTok);
+          }
+
+          const seriesSegment = extractSeriesSegment(relPath);
+          const segToken = normalizeLookupToken(seriesSegment);
+          const segParsed = splitTrailingYear(seriesSegment);
+          const segBaseToken = normalizeLookupToken(segParsed.base);
+          const matchesLastSearch =
+            Boolean(segToken) &&
+            lastSearchTokens.size > 0 &&
+            (lastSearchTokens.has(segToken) ||
+              (Boolean(segBaseToken) &&
+                lastSearchBaseTokens.has(segBaseToken) &&
+                yearsCompatible(segParsed.year, metaYear)));
+
+          return {
+            seriesSegment,
+            segToken,
+            segBaseToken,
+            segYear: segParsed.year,
+            matchesLastSearch,
+            lastSearchTokens,
+            lastSearchBaseTokens,
+            metaYear,
+            externalId: matchesLastSearch ? searchMeta?.externalId : undefined,
+            seriesTitle: matchesLastSearch
+              ? (searchMeta?.title ?? cleanedTitle ?? seriesSegment)
+              : seriesSegment,
+            aliases: matchesLastSearch ? rawAliases : []
+          };
+        };
 
         const formatJobSeasonLabel = (seasonNumber: number, folderKind: SeriesFolderKind): string =>
           folderKind === "specials"
@@ -1388,24 +1476,18 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
                 rootLabelClean && rootLabelClean !== "/" && cleanFolderPath.startsWith(`${rootLabelClean}/`)
                   ? cleanFolderPath.slice(rootLabelClean.length)
                   : cleanFolderPath;
-              const relSegsPlan = relPlanPath.split("/").map((s) => s.trim()).filter(Boolean);
-              const planSeriesSegment =
-                relSegsPlan.length >= 2 && isTrailingLeafSegment(relSegsPlan[relSegsPlan.length - 1]!)
-                  ? relSegsPlan[relSegsPlan.length - 2]!
-                  : (relSegsPlan[relSegsPlan.length - 1] ?? "");
-              const planSeriesTitle =
-                metaForPlan?.title ?? lastSearchResult?.intent.cleanedTitle ?? planSeriesSegment;
-              const planSeriesAliases = [
-                ...(metaForPlan?.originalTitle ? [metaForPlan.originalTitle] : []),
-                ...(metaForPlan?.aliases ?? []),
-                ...(lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : [])
-              ];
+              const planIdentity = resolveSeriesMemoryIdentity(
+                relPlanPath,
+                metaForPlan,
+                lastSearchResult?.intent.cleanedTitle
+              );
+              const planSeriesTitle = planIdentity.seriesTitle || planIdentity.seriesSegment;
               if (
                 cidOwner &&
                 !cidMatchesJob(cidOwner, plan.seasonNumber, planKind, {
-                  externalId: metaForPlan?.externalId,
+                  externalId: planIdentity.externalId,
                   seriesTitle: planSeriesTitle,
-                  aliases: planSeriesAliases
+                  aliases: planIdentity.aliases
                 })
               ) {
                 const ownerLabel = formatJobSeasonLabel(
@@ -1630,53 +1712,26 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           ...job,
           relativeFolderPath: stripRootPrefix(job.folderPath)
         }));
-        const extractSeriesSegment = (rawPath: string): string => {
-          const segs = rawPath
-            .split("/")
-            .map((s) => s.trim())
-            .filter(Boolean);
-          return segs.length >= 2 && isTrailingLeafSegment(segs[segs.length - 1]!)
-            ? segs[segs.length - 2]!
-            : (segs[segs.length - 1] ?? "");
-        };
-        const stripTrailingYear = (seg: string): string =>
-          seg.replace(/\s*\((?:19|20)\d{2}\)\s*$/u, "").trim();
-
-        const lastSearchAliases = Array.from(
-          new Set(
-            [
-              ...(meta?.originalTitle ? [meta.originalTitle] : []),
-              ...(meta?.aliases ?? []),
-              ...(lastSearchResult?.intent.cleanedTitle ? [lastSearchResult.intent.cleanedTitle] : [])
-            ].filter(Boolean)
-          )
-        );
-        const lastSearchTokens = new Set<string>();
-        for (const candidate of [meta?.title, ...lastSearchAliases]) {
-          if (!candidate) continue;
-          const t = normalizeLookupToken(candidate);
-          if (t) lastSearchTokens.add(t);
-          const noYear = normalizeLookupToken(stripTrailingYear(candidate));
-          if (noYear) lastSearchTokens.add(noYear);
-        }
-
         // Resolve each job's series memory identity and remembered folder strictly per job
         // so multi-series seasonPlans never pollute lastSearchResult's metadata or hijack another show's CID.
         const jobLookups = normalizedJobs.map((job) => {
-          const jobSeriesSegment = extractSeriesSegment(job.relativeFolderPath);
-          const jobSegToken = normalizeLookupToken(jobSeriesSegment);
-          const jobSegNoYearToken = normalizeLookupToken(stripTrailingYear(jobSeriesSegment));
-          const jobMatchesLastSearch =
-            lastSearchTokens.size > 0 &&
-            Boolean(
-              (jobSegToken && lastSearchTokens.has(jobSegToken)) ||
-                (jobSegNoYearToken && lastSearchTokens.has(jobSegNoYearToken))
-            );
-          const memoryExternalId = jobMatchesLastSearch ? meta?.externalId : undefined;
-          const memorySeriesTitle = jobMatchesLastSearch
-            ? (meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? jobSeriesSegment)
-            : jobSeriesSegment;
-          const memoryAliases = jobMatchesLastSearch ? lastSearchAliases : [];
+          const identity = resolveSeriesMemoryIdentity(
+            job.relativeFolderPath,
+            meta,
+            lastSearchResult?.intent.cleanedTitle
+          );
+          const {
+            segToken: jobSegToken,
+            segBaseToken: jobSegBaseToken,
+            segYear: jobSegYear,
+            matchesLastSearch: jobMatchesLastSearch,
+            lastSearchTokens,
+            lastSearchBaseTokens,
+            metaYear,
+            externalId: memoryExternalId,
+            seriesTitle: memorySeriesTitle,
+            aliases: memoryAliases
+          } = identity;
 
           const candidateRemembered = memorySeriesTitle
             ? seriesFolderStore.find({
@@ -1700,15 +1755,20 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
               rememberedSeason === job.seasonNumber;
             const rememberedSeriesSeg = extractSeriesSegment(rememberedPath);
             const remToken = normalizeLookupToken(rememberedSeriesSeg);
-            const remNoYearToken = normalizeLookupToken(stripTrailingYear(rememberedSeriesSeg));
+            const remParsed = splitTrailingYear(rememberedSeriesSeg);
+            const remBaseToken = normalizeLookupToken(remParsed.base);
             const seriesDirMatches =
-              !jobSegToken ||
-              !remToken ||
-              remToken === jobSegToken ||
-              (Boolean(jobSegNoYearToken) && Boolean(remNoYearToken) && remNoYearToken === jobSegNoYearToken) ||
-              (jobMatchesLastSearch &&
-                (lastSearchTokens.has(remToken) ||
-                  (Boolean(remNoYearToken) && lastSearchTokens.has(remNoYearToken))));
+              Boolean(jobSegToken && remToken) &&
+              (remToken === jobSegToken ||
+                (Boolean(jobSegBaseToken) &&
+                  Boolean(remBaseToken) &&
+                  remBaseToken === jobSegBaseToken &&
+                  yearsCompatible(jobSegYear, remParsed.year)) ||
+                (jobMatchesLastSearch &&
+                  (lastSearchTokens.has(remToken) ||
+                    (Boolean(remBaseToken) &&
+                      lastSearchBaseTokens.has(remBaseToken) &&
+                      yearsCompatible(remParsed.year, metaYear)))));
             if (seasonMatches && seriesDirMatches) {
               matchedRemembered = candidateRemembered;
               if (!effectiveCidOverride) {
@@ -1735,6 +1795,8 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           seasonNumber: number;
           folderKind: SeriesFolderKind;
           seasonLabel: string;
+          relativeFolderPath: string;
+          displayFolderPath: string;
           result: ReturnType<typeof redactUnknown<Awaited<ReturnType<typeof pan115Adapter.saveSeasonPack>>>>;
         }> = [];
 
@@ -1753,7 +1815,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             .filter(Boolean);
           // Align seriesAliases strictly to the series folder segment index (never parent category folders like '影视' or leaf 'Specials'!) (H1)
           const seriesSegIdx =
-            relSegs.length >= 2 && isTrailingLeafSegment(relSegs[relSegs.length - 1]!)
+            relSegs.length >= 2 && isGenericLeafSegment(relSegs[relSegs.length - 1]!)
               ? relSegs.length - 2
               : relSegs.length - 1;
           const alignedSegmentAliases = relSegs.map((_s, idx) =>
@@ -1776,19 +1838,25 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             confirmedManualReview: args.confirmedManualReview
           });
           const rawSafeResult = redactUnknown(result);
+          const matchedSameCid =
+            Boolean(matchedRemembered) && matchedRemembered!.targetCid === rawSafeResult.targetCid;
           const resolvedReusedRelPath =
-            rawSafeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
+            rawSafeResult.reusedExistingCid && matchedSameCid && matchedRemembered?.relativeFolderPath
               ? matchedRemembered.relativeFolderPath
               : undefined;
           const resolvedReusedDisplayPath =
-            rawSafeResult.reusedExistingCid && matchedRemembered?.folderPath
+            rawSafeResult.reusedExistingCid && matchedSameCid && matchedRemembered?.folderPath
               ? matchedRemembered.folderPath
               : undefined;
+          const effectiveRelPath = resolvedReusedRelPath ?? rawSafeResult.folderPath;
+          const effectiveDisplayPath =
+            resolvedReusedDisplayPath ??
+            buildDisplayFolderPath(effectiveRelPath, activeCfg.pan115DefaultFolderLabel);
           const safeResult =
             rawSafeResult.reusedExistingCid && (resolvedReusedDisplayPath || resolvedReusedRelPath)
               ? {
                   ...rawSafeResult,
-                  folderPath: resolvedReusedDisplayPath ?? resolvedReusedRelPath!
+                  folderPath: effectiveDisplayPath
                 }
               : rawSafeResult;
 
@@ -1866,6 +1934,8 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             seasonNumber: job.seasonNumber,
             folderKind: job.folderKind,
             seasonLabel: formatJobSeasonLabel(job.seasonNumber, job.folderKind),
+            relativeFolderPath: effectiveRelPath,
+            displayFolderPath: effectiveDisplayPath,
             result: safeResult
           });
         }
@@ -1902,8 +1972,8 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             seasonLabel: r.seasonLabel,
             ok: r.result.ok,
             targetCid: r.result.targetCid,
-            folderPath: buildDisplayFolderPath(r.result.folderPath, activeCfg.pan115DefaultFolderLabel),
-            relativeFolderPath: r.result.folderPath,
+            folderPath: r.displayFolderPath,
+            relativeFolderPath: r.relativeFolderPath,
             reusedExistingCid: r.result.reusedExistingCid,
             succeededCount: r.result.succeededCount,
             failedCount: r.result.failedCount,

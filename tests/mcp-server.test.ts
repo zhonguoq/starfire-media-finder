@@ -2223,6 +2223,118 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
         expect(aliasSc.reusedExistingCid).toBe(true);
         expect(aliasSc.targetCid).toBe(s1Sc.targetCid);
         expect(aliasSc.folderPath).toBe("/追剧/谜探休格/Season 01");
+
+        // 5. HIGH #1: explicit existingTargetCid pointing to Sugar S02 MUST be rejected for /寡妇湾/Season 02
+        const crossShowCidRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 2,
+                folderKind: "season",
+                folderPath: "/寡妇湾/Season 02",
+                existingTargetCid: sugarS2Cid,
+                items: [{ url: "magnet:?xt=urn:btih:6666666666666666666666666666666666666666", label: "寡妇湾 S02" }]
+              }
+            ]
+          }
+        });
+        expect(crossShowCidRes.isError).toBe(true);
+
+        // HIGH #1 (inverse): explicit existingTargetCid for Show B (widowCid) MUST be allowed
+        // even when lastSearchResult is Show A (Sugar)
+        const widowReuseRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/寡妇湾/Season 01",
+                existingTargetCid: widowCid,
+                items: [{ url: "magnet:?xt=urn:btih:7777777777777777777777777777777777777777", label: "寡妇湾 S01E02" }]
+              }
+            ]
+          }
+        });
+        expect(widowReuseRes.isError).toBe(false);
+        const widowReuseSc = widowReuseRes.structuredContent as { targetCid: string; reusedExistingCid?: boolean };
+        expect(widowReuseSc.targetCid).toBe(widowCid);
+        expect(widowReuseSc.reusedExistingCid).toBe(true);
+
+        // 6. MEDIUM #2: explicit override CID different from matchedRemembered.targetCid
+        // must NOT attach matchedRemembered's path to the explicit CID
+        const customOverrideCid = "888888";
+        foldersByParent.set(customOverrideCid, []);
+        const overrideRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/Sugar/Season 01",
+                existingTargetCid: customOverrideCid,
+                items: [{ url: "magnet:?xt=urn:btih:8888888888888888888888888888888888888888", label: "Sugar S01E03" }]
+              }
+            ]
+          }
+        });
+        expect(overrideRes.isError).toBe(false);
+        const overrideSc = overrideRes.structuredContent as { targetCid: string; folderPath: string };
+        expect(overrideSc.targetCid).toBe(customOverrideCid);
+        expect(overrideSc.folderPath).toBe("/Sugar/Season 01");
+
+        // 7. MEDIUM #4: generic bundle leaf (/狂怒追缉/全集 vs /寡妇湾/全集) must NOT collide
+        const bundleRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 0,
+                folderKind: "bundle",
+                folderPath: "/狂怒追缉/全集",
+                items: [{ url: "magnet:?xt=urn:btih:9999999999999999999999999999999999999991", label: "狂怒追缉 全集" }]
+              },
+              {
+                seasonNumber: 0,
+                folderKind: "bundle",
+                folderPath: "/寡妇湾/全集",
+                items: [{ url: "magnet:?xt=urn:btih:9999999999999999999999999999999999999992", label: "寡妇湾 全集" }]
+              }
+            ]
+          }
+        });
+        expect(bundleRes.isError).toBe(false);
+        const bundleSc = bundleRes.structuredContent as {
+          seasonResults: Array<{ targetCid: string; folderPath: string; relativeFolderPath: string }>;
+        };
+        expect(bundleSc.seasonResults[0]?.targetCid).not.toBe(bundleSc.seasonResults[1]?.targetCid);
+        // LOW #6: relativeFolderPath must NOT carry root prefix /追剧
+        expect(bundleSc.seasonResults[0]?.relativeFolderPath).toBe("/狂怒追缉/全集");
+        expect(bundleSc.seasonResults[0]?.folderPath).toBe("/追剧/狂怒追缉/全集");
+
+        // 8. LOW #5: conflicting year suffixes (2008 vs 2024) must NOT match Sugar (2024)
+        const remakeRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/谜探休格 (2008)/Season 01",
+                items: [{ url: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "谜探休格 2008 S01" }]
+              }
+            ]
+          }
+        });
+        expect(remakeRes.isError).toBe(false);
+        const remakeSc = remakeRes.structuredContent as { targetCid: string; reusedExistingCid?: boolean };
+        expect(remakeSc.reusedExistingCid).toBe(false);
+        expect(remakeSc.targetCid).not.toBe(s1Sc.targetCid);
+        expect(remakeSc.targetCid).not.toBe(customOverrideCid);
+        const remakeEntry = seriesFolderStore.findByTargetCid(remakeSc.targetCid);
+        expect(remakeEntry?.externalId).toBeUndefined();
       } finally {
         await pan115AuthManager.closeActiveSession();
         await client.close();
