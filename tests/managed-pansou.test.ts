@@ -520,6 +520,7 @@ with tarfile.open(${JSON.stringify(symlinkTar)}, "w:gz") as tf:
 
       // M5: stop() while ensureBinary() is in flight does NOT spawn an orphan child
       const raceDir = join(dir, "m5-stop");
+      const hostAsset = resolvePanSouPlatformAsset(process.platform, process.arch);
       const raceRunner = new ManagedPanSouRunner({
         config: loadConfig({ STARFIRE_DATA_DIR: raceDir, STARFIRE_PANSOU_RELEASE_TAG: "race-tag" }),
         fetchImpl: async (url) => {
@@ -529,12 +530,12 @@ with tarfile.open(${JSON.stringify(symlinkTar)}, "w:gz") as tf:
               JSON.stringify({
                 schemaVersion: 1,
                 tag: "race-tag",
-                assets: { "darwin-arm64": { filename: "pansou-darwin-arm64.tar.gz", sha256: shaA } }
+                assets: { [hostAsset.key]: { filename: hostAsset.assetName, sha256: shaA } }
               }),
               { status: 200 }
             );
           }
-          if (url.endsWith("checksums.txt")) return new Response(`${shaA}  pansou-darwin-arm64.tar.gz\n`);
+          if (url.endsWith("checksums.txt")) return new Response(`${shaA}  ${hostAsset.assetName}\n`);
           return new Response(binA, { status: 200 });
         }
       });
