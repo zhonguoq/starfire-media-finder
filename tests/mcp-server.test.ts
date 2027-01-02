@@ -1968,4 +1968,268 @@ describe("REQ-05, REQ-06, REQ-07, REQ-15, REQ-16: MCP Server protocol, auto-QR, 
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("Issue #3: multi-series seasonPlans isolates seriesFolderStore per job, blocks mismatched CID hijack, and returns actual reused folderPath", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dataDir = mkdtempSync(join(tmpdir(), "starfire-issue3-"));
+    const foldersByParent = new Map<string, Array<{ cid: string; name: string }>>([
+      ["900", []]
+    ]);
+    let nextCid = 5000;
+    const offlineTasks: Array<{ wp_path_id: string; url: string }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("api.themoviedb.org/3/search/tv")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                id: 203744,
+                name: "谜探休格",
+                original_name: "Sugar",
+                first_air_date: "2024-04-05",
+                overview: "Private detective John Sugar."
+              }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("api.themoviedb.org/3/tv/203744")) {
+        return new Response(
+          JSON.stringify({
+            id: 203744,
+            name: "谜探休格",
+            original_name: "Sugar",
+            first_air_date: "2024-04-05",
+            alternative_titles: { results: [{ title: "Sugar" }] }
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("webapi.115.com/files/add")) {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        const params = new URLSearchParams(bodyText);
+        const pid = params.get("pid") ?? "0";
+        const cname = params.get("cname") ?? "";
+        const list = foldersByParent.get(pid) ?? [];
+        const existing = list.find((f) => f.name === cname);
+        if (existing) {
+          return new Response(JSON.stringify({ state: true, cid: existing.cid, file_id: existing.cid }), {
+            status: 200
+          });
+        }
+        const cid = String(nextCid++);
+        list.push({ cid, name: cname });
+        foldersByParent.set(pid, list);
+        foldersByParent.set(cid, []);
+        return new Response(JSON.stringify({ state: true, cid, file_id: cid }), { status: 200 });
+      }
+      if (url.includes("webapi.115.com/files")) {
+        const parsed = new URL(url);
+        const cid = parsed.searchParams.get("cid") ?? "0";
+        if (parsed.searchParams.get("aid") === "1" && !parsed.searchParams.has("limit")) {
+          return new Response(JSON.stringify({ state: true, data: [] }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({
+            state: true,
+            data: (foldersByParent.get(cid) ?? []).map((f) => ({ cid: f.cid, n: f.name }))
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("ct=offline&ac=space")) {
+        return new Response(JSON.stringify({ state: true, sign: "sig", time: 1798277000 }), { status: 200 });
+      }
+      if (url.includes("115.com/web/lixian/")) {
+        const bodyText = typeof init?.body === "string" ? init.body : "";
+        const params = new URLSearchParams(bodyText);
+        if (url.includes("add_task_url") || url.includes("add_task_urls")) {
+          offlineTasks.push({
+            wp_path_id: params.get("wp_path_id") ?? "",
+            url: params.get("url") ?? params.get("url[0]") ?? ""
+          });
+          return new Response(
+            JSON.stringify({
+              state: true,
+              result: [{ state: true, info_hash: "deadbeef00000000000000000000000000000001" }]
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ state: true, sign: "sig", time: 1798277000 }), { status: 200 });
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    try {
+      const store = new MemorySecretStore({
+        TMDB_API_KEY: "test-tmdb-key",
+        PAN115_COOKIE: "UID=12345_A1_1798276256; CID=cidsecret1234567890; SEID=seidsecret1234567890"
+      });
+      const { server, pan115AuthManager, seriesFolderStore } = createMediaFinderServer({
+        secretStore: store,
+        config: {
+          ...loadConfig({ STARFIRE_PANSOU_MODE: "demo" }),
+          dataDir,
+          pansouBaseUrl: undefined,
+          customSearchProviders: [],
+          bangumiUserAgent: "starfire-dev/starfire-media-finder/1.3.0 (https://example.com)",
+          enableNicheProvider: false,
+          pan115DefaultCid: "900",
+          pan115RootConfigured: true,
+          pan115DefaultFolderLabel: "/追剧",
+          pan115DefaultRemoteAccess: "local",
+          baiduDefaultTargetPath: "/StarfireDownloads",
+          metadataCacheTtlMs: 60000,
+          httpTimeoutMs: 5000,
+          pansouTimeoutMs: 5000,
+          keychainServiceName: "starfire-test-issue3"
+        },
+        fetchImpl: mockFetch
+      });
+
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "issue3-test-client", version: "1.0.0" });
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      try {
+        // 1. Search Sugar (tmdb:tv:203744) so lastSearchResult is set to 谜探休格
+        await client.callTool({
+          name: "search_media_resources",
+          arguments: { query: "谜探休格 S01" }
+        });
+
+        // 2. Save explicit multi-series seasonPlans spanning 3 distinct shows
+        const multiRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/狂怒追缉/Season 01",
+                items: [{ url: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", label: "狂怒追缉 S01" }]
+              },
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/寡妇湾/Season 01",
+                items: [{ url: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222", label: "寡妇湾 S01" }]
+              },
+              {
+                seasonNumber: 2,
+                folderKind: "season",
+                folderPath: "/谜探休格/Season 02",
+                items: [{ url: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333", label: "谜探休格 S02" }]
+              }
+            ]
+          }
+        });
+        expect(multiRes.isError).toBe(false);
+        const multiSc = multiRes.structuredContent as {
+          seasonResults: Array<{ folderPath: string; targetCid: string }>;
+        };
+        const rageCid = multiSc.seasonResults[0]!.targetCid;
+        const widowCid = multiSc.seasonResults[1]!.targetCid;
+        const sugarS2Cid = multiSc.seasonResults[2]!.targetCid;
+
+        // Verify Sugar's memory ONLY contains S02, never 狂怒追缉 or 寡妇湾
+        const sugarEntries = seriesFolderStore.listAllForSeries({
+          externalId: "tmdb:tv:203744",
+          seriesTitle: "谜探休格",
+          aliases: ["Sugar"]
+        });
+        expect(sugarEntries).toHaveLength(1);
+        expect(sugarEntries[0]?.seasonNumber).toBe(2);
+        expect(sugarEntries[0]?.targetCid).toBe(sugarS2Cid);
+        expect(sugarEntries[0]?.folderPath).toBe("/追剧/谜探休格/Season 02");
+
+        // Verify other shows were stored cleanly without Sugar's externalId
+        const widowEntry = seriesFolderStore.findByTargetCid(widowCid);
+        expect(widowEntry?.seriesTitle).toBe("寡妇湾");
+        expect(widowEntry?.externalId).toBeUndefined();
+        const rageEntry = seriesFolderStore.findByTargetCid(rageCid);
+        expect(rageEntry?.seriesTitle).toBe("狂怒追缉");
+        expect(rageEntry?.externalId).toBeUndefined();
+
+        // 3. Even if a legacy corrupted entry links tmdb:tv:203744 S01 to 寡妇湾's CID,
+        // saving /谜探休格/Season 01 MUST NOT hijack to 寡妇湾's CID!
+        seriesFolderStore.remember({
+          externalId: "tmdb:tv:203744",
+          seriesTitle: "谜探休格",
+          aliases: ["Sugar"],
+          seasonNumber: 1,
+          folderKind: "season",
+          baseCid: "900",
+          targetCid: widowCid,
+          folderPath: "/追剧/寡妇湾/Season 01",
+          relativeFolderPath: "/寡妇湾/Season 01",
+          transferredEpisodes: []
+        });
+
+        const sugarS1Res = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/谜探休格/Season 01",
+                items: [{ url: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444", label: "谜探休格 S01" }]
+              }
+            ]
+          }
+        });
+        expect(sugarS1Res.isError).toBe(false);
+        const s1Sc = sugarS1Res.structuredContent as {
+          ok: boolean;
+          targetCid: string;
+          folderPath: string;
+          reusedExistingCid?: boolean;
+        };
+        expect(s1Sc.ok).toBe(true);
+        expect(s1Sc.targetCid).not.toBe(widowCid);
+        expect(s1Sc.reusedExistingCid).toBe(false);
+        expect(offlineTasks[offlineTasks.length - 1]?.wp_path_id).toBe(s1Sc.targetCid);
+
+        // 4. Legitimate alias reuse (/Sugar/Season 01 matches /追剧/谜探休格/Season 01)
+        // reuses Sugar's real S01 CID and returns the actual resolved folderPath
+        const aliasReuseRes = await client.callTool({
+          name: "save_115_season_pack",
+          arguments: {
+            seasonPlans: [
+              {
+                seasonNumber: 1,
+                folderKind: "season",
+                folderPath: "/Sugar/Season 01",
+                items: [{ url: "magnet:?xt=urn:btih:5555555555555555555555555555555555555555", label: "Sugar S01E02" }]
+              }
+            ]
+          }
+        });
+        expect(aliasReuseRes.isError).toBe(false);
+        const aliasSc = aliasReuseRes.structuredContent as {
+          ok: boolean;
+          targetCid: string;
+          folderPath: string;
+          reusedExistingCid?: boolean;
+        };
+        expect(aliasSc.ok).toBe(true);
+        expect(aliasSc.reusedExistingCid).toBe(true);
+        expect(aliasSc.targetCid).toBe(s1Sc.targetCid);
+        expect(aliasSc.folderPath).toBe("/追剧/谜探休格/Season 01");
+      } finally {
+        await pan115AuthManager.closeActiveSession();
+        await client.close();
+        await server.close();
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

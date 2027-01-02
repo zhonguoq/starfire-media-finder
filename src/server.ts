@@ -28,7 +28,13 @@ import {
   SPECIALS_SEGMENT_RE,
   stripTrailingSeasonFolderSegment
 } from "./search/series.js";
-import { entryMatchesSeries, inferFolderKind, SeriesFolderStore, type RememberedSeriesFolder } from "./storage/series-folders.js";
+import {
+  entryMatchesSeries,
+  inferFolderKind,
+  normalizeLookupToken,
+  SeriesFolderStore,
+  type RememberedSeriesFolder
+} from "./storage/series-folders.js";
 import { OsKeychainSecretStore, type SecretStore } from "./security/keychain.js";
 import { redactString, redactUnknown } from "./security/redactor.js";
 import type {
@@ -1624,17 +1630,19 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
           ...job,
           relativeFolderPath: stripRootPrefix(job.folderPath)
         }));
-        const firstRelSegments = normalizedJobs[0]!.relativeFolderPath
-          .split("/")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const firstSeriesSegment =
-          firstRelSegments.length >= 2 && isTrailingLeafSegment(firstRelSegments[firstRelSegments.length - 1]!)
-            ? firstRelSegments[firstRelSegments.length - 2]!
-            : (firstRelSegments[firstRelSegments.length - 1] ?? "");
-        const seriesTitleForMemory =
-          meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? firstSeriesSegment;
-        const seriesAliases = Array.from(
+        const extractSeriesSegment = (rawPath: string): string => {
+          const segs = rawPath
+            .split("/")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          return segs.length >= 2 && isTrailingLeafSegment(segs[segs.length - 1]!)
+            ? segs[segs.length - 2]!
+            : (segs[segs.length - 1] ?? "");
+        };
+        const stripTrailingYear = (seg: string): string =>
+          seg.replace(/\s*\((?:19|20)\d{2}\)\s*$/u, "").trim();
+
+        const lastSearchAliases = Array.from(
           new Set(
             [
               ...(meta?.originalTitle ? [meta.originalTitle] : []),
@@ -1643,32 +1651,79 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             ].filter(Boolean)
           )
         );
+        const lastSearchTokens = new Set<string>();
+        for (const candidate of [meta?.title, ...lastSearchAliases]) {
+          if (!candidate) continue;
+          const t = normalizeLookupToken(candidate);
+          if (t) lastSearchTokens.add(t);
+          const noYear = normalizeLookupToken(stripTrailingYear(candidate));
+          if (noYear) lastSearchTokens.add(noYear);
+        }
 
-        // Resolve each job's remembered folder strictly by THAT job's seasonNumber + folderKind (never hijack!)
+        // Resolve each job's series memory identity and remembered folder strictly per job
+        // so multi-series seasonPlans never pollute lastSearchResult's metadata or hijack another show's CID.
         const jobLookups = normalizedJobs.map((job) => {
-          const matchedRemembered = seriesTitleForMemory
+          const jobSeriesSegment = extractSeriesSegment(job.relativeFolderPath);
+          const jobSegToken = normalizeLookupToken(jobSeriesSegment);
+          const jobSegNoYearToken = normalizeLookupToken(stripTrailingYear(jobSeriesSegment));
+          const jobMatchesLastSearch =
+            lastSearchTokens.size > 0 &&
+            Boolean(
+              (jobSegToken && lastSearchTokens.has(jobSegToken)) ||
+                (jobSegNoYearToken && lastSearchTokens.has(jobSegNoYearToken))
+            );
+          const memoryExternalId = jobMatchesLastSearch ? meta?.externalId : undefined;
+          const memorySeriesTitle = jobMatchesLastSearch
+            ? (meta?.title ?? lastSearchResult?.intent.cleanedTitle ?? jobSeriesSegment)
+            : jobSeriesSegment;
+          const memoryAliases = jobMatchesLastSearch ? lastSearchAliases : [];
+
+          const candidateRemembered = memorySeriesTitle
             ? seriesFolderStore.find({
-                externalId: meta?.externalId,
-                seriesTitle: seriesTitleForMemory,
-                aliases: seriesAliases,
+                externalId: memoryExternalId,
+                seriesTitle: memorySeriesTitle,
+                aliases: memoryAliases,
                 seasonNumber: job.seasonNumber,
                 folderKind: job.folderKind
               })
             : undefined;
+
+          let matchedRemembered: RememberedSeriesFolder | undefined;
           let effectiveCidOverride = job.targetCidOverride;
-          if (!effectiveCidOverride && matchedRemembered) {
-            const rememberedSeason = extractSeasonNumberFromFolderPath(
-              matchedRemembered.relativeFolderPath || matchedRemembered.folderPath
-            );
+          if (candidateRemembered) {
+            const rememberedPath =
+              candidateRemembered.relativeFolderPath || candidateRemembered.folderPath;
+            const rememberedSeason = extractSeasonNumberFromFolderPath(rememberedPath);
             const seasonMatches =
               job.seasonNumber === 0 ||
               rememberedSeason === undefined ||
               rememberedSeason === job.seasonNumber;
-            if (seasonMatches) {
-              effectiveCidOverride = matchedRemembered.targetCid;
+            const rememberedSeriesSeg = extractSeriesSegment(rememberedPath);
+            const remToken = normalizeLookupToken(rememberedSeriesSeg);
+            const remNoYearToken = normalizeLookupToken(stripTrailingYear(rememberedSeriesSeg));
+            const seriesDirMatches =
+              !jobSegToken ||
+              !remToken ||
+              remToken === jobSegToken ||
+              (Boolean(jobSegNoYearToken) && Boolean(remNoYearToken) && remNoYearToken === jobSegNoYearToken) ||
+              (jobMatchesLastSearch &&
+                (lastSearchTokens.has(remToken) ||
+                  (Boolean(remNoYearToken) && lastSearchTokens.has(remNoYearToken))));
+            if (seasonMatches && seriesDirMatches) {
+              matchedRemembered = candidateRemembered;
+              if (!effectiveCidOverride) {
+                effectiveCidOverride = candidateRemembered.targetCid;
+              }
             }
           }
-          return { job, matchedRemembered, effectiveCidOverride };
+          return {
+            job,
+            memoryExternalId,
+            memorySeriesTitle,
+            memoryAliases,
+            matchedRemembered,
+            effectiveCidOverride
+          };
         });
 
         // Require one-time root folder selection once if ANY job lacks both baseCid and effectiveCidOverride
@@ -1684,7 +1739,14 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
         }> = [];
 
         for (let jobIdx = 0; jobIdx < jobLookups.length; jobIdx += 1) {
-          const { job, matchedRemembered, effectiveCidOverride } = jobLookups[jobIdx]!;
+          const {
+            job,
+            memoryExternalId,
+            memorySeriesTitle,
+            memoryAliases,
+            matchedRemembered,
+            effectiveCidOverride
+          } = jobLookups[jobIdx]!;
           const relSegs = job.relativeFolderPath
             .split("/")
             .map((s) => s.trim())
@@ -1695,7 +1757,7 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
               ? relSegs.length - 2
               : relSegs.length - 1;
           const alignedSegmentAliases = relSegs.map((_s, idx) =>
-            idx === seriesSegIdx ? seriesAliases : []
+            idx === seriesSegIdx ? memoryAliases : []
           );
 
           const result = await pan115Adapter.saveSeasonPack({
@@ -1713,13 +1775,28 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
             })),
             confirmedManualReview: args.confirmedManualReview
           });
-          const safeResult = redactUnknown(result);
+          const rawSafeResult = redactUnknown(result);
+          const resolvedReusedRelPath =
+            rawSafeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
+              ? matchedRemembered.relativeFolderPath
+              : undefined;
+          const resolvedReusedDisplayPath =
+            rawSafeResult.reusedExistingCid && matchedRemembered?.folderPath
+              ? matchedRemembered.folderPath
+              : undefined;
+          const safeResult =
+            rawSafeResult.reusedExistingCid && (resolvedReusedDisplayPath || resolvedReusedRelPath)
+              ? {
+                  ...rawSafeResult,
+                  folderPath: resolvedReusedDisplayPath ?? resolvedReusedRelPath!
+                }
+              : rawSafeResult;
 
           // Persist staleCidForgotten and any succeeded items BEFORE returning on mid-batch auth failure! (H3)
           if (safeResult.staleCidForgotten) {
             seriesFolderStore.forgetTargetCid(safeResult.staleCidForgotten);
           }
-          if (safeResult.succeededCount > 0 && seriesTitleForMemory) {
+          if (safeResult.succeededCount > 0 && memorySeriesTitle) {
             const savedEpisodes = new Set<number>();
             for (const item of safeResult.itemResults) {
               if (!item.ok) continue;
@@ -1737,18 +1814,14 @@ export function createMediaFinderServer(deps: MediaFinderServerDeps = {}): Media
                 }
               }
             }
-            const persistedRelPath =
-              safeResult.reusedExistingCid && matchedRemembered?.relativeFolderPath
-                ? matchedRemembered.relativeFolderPath
-                : safeResult.folderPath;
+            const persistedRelPath = resolvedReusedRelPath ?? rawSafeResult.folderPath;
             const persistedDisplayPath =
-              safeResult.reusedExistingCid && matchedRemembered?.folderPath
-                ? matchedRemembered.folderPath
-                : buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
+              resolvedReusedDisplayPath ??
+              buildDisplayFolderPath(persistedRelPath, activeCfg.pan115DefaultFolderLabel);
             seriesFolderStore.remember({
-              externalId: meta?.externalId,
-              seriesTitle: seriesTitleForMemory,
-              aliases: seriesAliases,
+              externalId: memoryExternalId,
+              seriesTitle: memorySeriesTitle,
+              aliases: memoryAliases,
               seasonNumber: job.seasonNumber,
               folderKind: job.folderKind,
               baseCid: effectiveBaseCid,
